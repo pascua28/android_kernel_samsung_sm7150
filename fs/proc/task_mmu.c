@@ -1767,7 +1767,7 @@ cont:
 			break;
 	}
 	pte_unmap_unlock(start_pte, ptl);
-	reclaim_pages_from_list(&page_list, vma);
+	reclaim_pages_from_list(&page_list);
 	if (addr < end)
 		goto cont;
 
