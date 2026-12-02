@@ -1749,12 +1749,6 @@ cont:
 		if (!page)
 			continue;
 
-		if (PageUnevictable(page))
-			continue;
-
-		if (!PageLRU(page))
-			continue;
-
 		if (isolate_lru_page(page))
 			continue;
 
