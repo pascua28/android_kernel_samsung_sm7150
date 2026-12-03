@@ -95,6 +95,17 @@ jobs:
           name: PrimeKernel-${{ matrix.device.name }}-${{ needs.prepare.outputs.release_ts }}
           path: AnyKernel3/
 
+      - name: Upload A71 images
+        if: matrix.device.name == 'a71'
+        uses: actions/upload-artifact@v5
+        with:
+          name: a71
+          path: |
+            boot-a71.img
+            dtbo-a71.img
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload release notes
         if: matrix.device.name == 'a71'
         uses: actions/upload-artifact@v5
@@ -138,7 +149,7 @@ jobs:
           name: "PrimeKernel-${{ needs.prepare.outputs.release_ts }}"
           files: |
             artifacts/*.zip
-            boot.img
-            out/dtbo.img
+            artifacts/a71/boot-a71.img
+            artifacts/a71/dtbo-a71.img
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
