@@ -1,5 +1,7 @@
 #!/bin/sh
 
+set -euo pipefail
+
 KERNEL_DIR=$(pwd)
 DEVICE="$1"
 DEVICE2="$2"
