@@ -46,6 +46,9 @@ build_dtbo() {
     echo "-----------------------------------------------"
     DTBO_FILES=$(find $(pwd)/out/arch/arm64/boot/dts/samsung/ -name sm*150-sec-$DEVICE-eur-overlay-*.dtbo)
     $(pwd)/tools/mkdtimg create $(pwd)/out/dtbo.img --page_size=4096 ${DTBO_FILES}
+    if [[ "$DEVICE" == "a71" ]]; then
+        cp out/dtbo.img dtbo-$DEVICE.img
+    fi
 }
 
 build_boot() {
@@ -83,7 +86,7 @@ build_boot() {
         --pagesize "$PAGESZ" \
         --os_version 16.0.0 \
         --os_patch_level "$MONTH" \
-        --output boot.img
+        --output boot-$DEVICE.img
 }
 
 prepare_ak3() {
@@ -103,5 +106,7 @@ prepare_ak3() {
 build_kernel
 build_dtb
 build_dtbo
-build_boot
+if [[ "$DEVICE" == "a71" ]]; then
+    build_boot
+fi
 prepare_ak3
