@@ -4429,7 +4429,7 @@ static void _sde_plane_install_properties(struct drm_plane *plane,
 
 	psde->catalog = catalog;
 
-	if (is_aosp) {
+	if (static_branch_unlikely(&is_aosp)) {
 		if (!sde_is_custom_client() && plane->type != DRM_PLANE_TYPE_PRIMARY) {
 			/* reserve zpos == 0 for primary planes */
 			zpos_def = drm_plane_index(plane) + 1;
@@ -4452,14 +4452,16 @@ static void _sde_plane_install_properties(struct drm_plane *plane,
 		}
 	}
 
-	if (is_aosp) {
-		msm_property_install_range(&psde->property_info, "zpos",
-			0x0, 0, INT_MAX, zpos_def, PLANE_PROP_ZPOS);
+	if (static_branch_unlikely(&is_aosp)) {
 		msm_property_install_range(&psde->property_info, "fod",
 			0x0, 0, INT_MAX, 0, PLANE_PROP_FOD);
-	} else
+
+		msm_property_install_range(&psde->property_info, "zpos",
+			0x0, 0, INT_MAX, zpos_def, PLANE_PROP_ZPOS);
+	} else {
 		msm_property_install_range(&psde->property_info, "zpos",
 			0x0, 0, zpos_max, zpos_def, PLANE_PROP_ZPOS);
+	}
 
 	msm_property_install_range(&psde->property_info, "alpha",
 		0x0, 0, 255, 255, PLANE_PROP_ALPHA);
@@ -4910,7 +4912,7 @@ static int sde_plane_atomic_set_property(struct drm_plane *plane,
 		SDE_ERROR_PLANE(psde, "invalid state\n");
 	} else {
 		pstate = to_sde_plane_state(state);
-		if (is_aosp) {
+		if (static_branch_unlikely(&is_aosp)) {
 			idx = msm_property_index(&psde->property_info,
 					property);
 			if (idx == PLANE_PROP_ZPOS) {
@@ -4931,7 +4933,7 @@ static int sde_plane_atomic_set_property(struct drm_plane *plane,
 		ret = msm_property_atomic_set(&psde->property_info,
 				&pstate->property_state, property, val);
 		if (!ret) {
-			if (!is_aosp)
+			if (!static_branch_unlikely(&is_aosp))
 				idx = msm_property_index(&psde->property_info,
 					property);
 

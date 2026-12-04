@@ -1047,7 +1047,7 @@ static ssize_t rear_flash_store(struct device *dev,
 		mode = S2MU106_FLED_MODE_OFF;
 	} else if (value == 1) {
 		mode = S2MU106_FLED_MODE_TORCH;
-		if (is_aosp)
+		if (static_branch_unlikely(&is_aosp))
 			torch_current = g_fled_data->flashlight_current[4];
 		else
 			torch_current = g_fled_data->flashlight_current[0];

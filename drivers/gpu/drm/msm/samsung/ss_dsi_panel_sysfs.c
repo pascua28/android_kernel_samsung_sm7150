@@ -3915,7 +3915,7 @@ static ssize_t ss_finger_hbm_store(struct device *dev,
 	LCD_INFO("mask_bl_level value : %d\n", value);
 	vdd->br.finger_mask_bl_level = value;
 
-	if (is_aosp) {
+	if (static_branch_unlikely(&is_aosp)) {
 		// brightness value > 0 means enabled
 		if (value > 0) {
 			vdd->finger_mask = 1;

@@ -2219,7 +2219,7 @@ int ss_panel_off_post(struct samsung_display_driver_data *vdd)
 	LCD_INFO("+\n");
 
 #ifdef CONFIG_SEC_A70Q_PROJECT
-	if (is_aosp) {
+	if (static_branch_unlikely(&is_aosp)) {
 		if (vdd->finger_mask)
 			vdd->finger_mask = 0;
 

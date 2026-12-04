@@ -443,7 +443,7 @@ void ist40xx_special_cmd(struct ist40xx_data *data, int cmd)
 					data->scrub_id = SPONGE_EVENT_TYPE_FOD;
 					input_info(true, &data->client->dev,
 						"FOD %s\n", g_msg.b.gid ? "normal" : "long");
-					if (is_aosp) {
+					if (static_branch_unlikely(&is_aosp)) {
 						data->fod_pressed = true;
 						sysfs_notify(&data->input_dev->dev.kobj, NULL, "fod_pressed");
 					}
@@ -451,7 +451,7 @@ void ist40xx_special_cmd(struct ist40xx_data *data, int cmd)
 					data->scrub_id = SPONGE_EVENT_TYPE_FOD_RELEASE;
 					input_info(true, &data->client->dev,
 						"FOD release\n");
-					if (is_aosp) {
+					if (static_branch_unlikely(&is_aosp)) {
 						data->fod_pressed = false;
 						sysfs_notify(&data->input_dev->dev.kobj, NULL, "fod_pressed");
 					}
@@ -460,7 +460,7 @@ void ist40xx_special_cmd(struct ist40xx_data *data, int cmd)
 					input_info(true, &data->client->dev,
 						"FOD out\n");
 				}
-				if (!is_aosp) {
+				if (!static_branch_unlikely(&is_aosp)) {
 					input_report_key(data->input_dev,
 						KEY_BLACK_UI_GESTURE,
 						true);
@@ -1010,7 +1010,7 @@ irqreturn_t ist40xx_irq_thread(int irq, void *ptr)
 	if (PARSE_HOVER_NOTI(*msg)) {
 		if (data->hover != PARSE_HOVER_VAL(*msg))
 			data->hover = PARSE_HOVER_VAL(*msg);
-		hover_data = is_aosp ? data->hover : !data->hover;
+		hover_data = static_branch_unlikely(&is_aosp) ? data->hover : !data->hover;
 		input_report_abs(data->input_dev_proximity, ABS_MT_CUSTOM, hover_data);
 		input_sync(data->input_dev_proximity);
 		input_info(true, &data->client->dev, "Hover Level %d\n", hover_data);

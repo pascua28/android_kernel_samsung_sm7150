@@ -645,7 +645,7 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 		if (vdd->support_optical_fingerprint) {
 			finger_mask_state = sde_connector_get_property(c_conn->base.state,
 					CONNECTOR_PROP_FINGERPRINT_MASK);
-			if (is_aosp) {
+			if (static_branch_unlikely(&is_aosp)) {
 				if (finger_mask_state == 0 && vdd->finger_mask == 1) {
 					finger_mask_state = vdd->finger_mask;
 					SDE_ERROR("[FINGER_MASK]updated finger mask mode %d\n", vdd->finger_mask);
