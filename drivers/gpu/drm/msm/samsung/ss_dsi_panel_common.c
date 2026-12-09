@@ -229,27 +229,12 @@ static void ss_event_frame_update(
 {
 	struct panel_func *panel_func = NULL;
 	static u8 frame_count = 1;
-	s64 cur_time_64;
-	int wait_time_32;
-	s64 wait_time_64;
-	int sleep_out_delay_32;
-	s64 sleep_out_delay_64;
+	s64 elapsed_time;
+	s64 remaining_time;
+	int sleep_out_delay;
+	int wait_time;
 
 	panel_func = &vdd->panel_func;
-
-	sleep_out_delay_32 = vdd->dtsi_data.samsung_wait_after_sleep_out_delay;
-	sleep_out_delay_64 = (s64)sleep_out_delay_32;
-
-	cur_time_64 = ktime_to_ms(ktime_get());
-	wait_time_64 = sleep_out_delay_64 - (cur_time_64 - vdd->sleep_out_time_64);
-
-	/* To protect 64bit overflow & underflow */
-	if (wait_time_64 <= 0)
-		wait_time_32 = 0;
-	else if (wait_time_64 > sleep_out_delay_64)
-		wait_time_32 = sleep_out_delay_32;
-	else
-		wait_time_32 = (s32)wait_time_64;
 
 	if (vdd->dtsi_data.samsung_osc_te_fitting &&
 			!(vdd->te_fitting_info.status & TE_FITTING_DONE)) {
@@ -258,6 +243,19 @@ static void ss_event_frame_update(
 	}
 
 	if (vdd->display_status_dsi.wait_disp_on) {
+		sleep_out_delay = vdd->dtsi_data.samsung_wait_after_sleep_out_delay;
+		wait_time = 0;
+
+		if (sleep_out_delay > 0) {
+			elapsed_time = ktime_to_ms(ktime_get()) -
+				vdd->sleep_out_time_64;
+			remaining_time = (s64)sleep_out_delay - elapsed_time;
+
+			/* Protect against overflow and underflow. */
+			if (remaining_time > 0)
+				wait_time = min_t(s64, remaining_time,
+					sleep_out_delay);
+		}
 		/* TODO: Add condition to check the susupend state
 		 * insted of !msm_is_suspend_state(GET_DRM_DEV(vdd))
 		 */
@@ -270,15 +268,16 @@ static void ss_event_frame_update(
 		}
 		frame_count = 1;
 
-		if (vdd->dtsi_data.samsung_wait_after_sleep_out_delay) {
-			if (wait_time_32 > 0) {
-				LCD_ERR("sleep_out_delay:%d sleep_out_t:%llu cur_t:%llu wait_t:%d start\n", sleep_out_delay_32,
-					  vdd->sleep_out_time_64, cur_time_64, wait_time_32);
-				usleep_range(wait_time_32*1000, wait_time_32*1000);
-				LCD_ERR("wait_t: %d end\n", wait_time_32);
+		if (sleep_out_delay > 0) {
+			if (wait_time > 0) {
+				LCD_DEBUG("sleep_out_delay:%d wait_t:%d start\n",
+					sleep_out_delay, wait_time);
+				usleep_range(wait_time * 1000,
+					wait_time * 1000);
+				LCD_DEBUG("wait_t: %d end\n", wait_time);
 			} else
-				LCD_ERR("sleep_out_delay:%d sleep_out_t:%llu cur_t:%llu wait_t:%d skip\n", sleep_out_delay_32,
-					  vdd->sleep_out_time_64, cur_time_64, wait_time_32);
+				LCD_DEBUG("sleep_out_delay:%d wait skipped\n",
+					sleep_out_delay);
 		}
 
 		ss_send_cmd(vdd, TX_DISPLAY_ON);
@@ -379,25 +378,24 @@ static void ss_check_te(struct samsung_display_driver_data *vdd)
 static void ss_wait_for_te_gpio(struct samsung_display_driver_data *vdd, int num_of_te, int delay_after_te)
 {
 	unsigned int disp_te_gpio;
-	int rc, te_count = 0;
+	int rc, te_count;
 	int te_max = 20000; /*sampling 100ms */
 	int iter;
-	s64 start_time_1_64, start_time_3_64;
+
+	disp_te_gpio = ss_get_te_gpio(vdd);
+	if (!gpio_is_valid(disp_te_gpio)) {
+		LCD_ERR("disp_te_gpio is not valid\n");
+		return;
+	}
 
 	preempt_disable();
-	disp_te_gpio = ss_get_te_gpio(vdd);
 	for(iter = 0 ; iter < num_of_te ; iter++) {
-		start_time_1_64 = ktime_to_us(ktime_get());
-		if (gpio_is_valid(disp_te_gpio)) {
-			for (te_count = 0 ; te_count < te_max ; te_count++) {
-				rc = gpio_get_value(disp_te_gpio);
-				if (rc == 1) {
-					start_time_3_64 = ktime_to_us(ktime_get());
-					LCD_ERR("ss_wait_for_te_gpio  = %llu\n", start_time_3_64- start_time_1_64);
-					break;
-				}
-				ndelay(5000);
-			}
+		for (te_count = 0; te_count < te_max; te_count++) {
+			rc = gpio_get_value(disp_te_gpio);
+			if (rc == 1)
+				break;
+
+			ndelay(5000);
 		}
 		if (te_count == te_max)
 			LCD_ERR("LDI doesn't generate TE");
