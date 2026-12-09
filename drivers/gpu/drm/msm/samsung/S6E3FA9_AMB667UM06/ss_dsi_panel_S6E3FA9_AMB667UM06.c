@@ -1060,6 +1060,12 @@ static int poc_write(struct samsung_display_driver_data *vdd, u8 *data, u32 writ
 	u64 sde_mnoc_ab, sde_mnoc_ib;
 	struct dsi_display *display = NULL; 
 
+	static const enum dsi_cmd_set_type cmds[] = {
+		TX_POC_ENABLE,
+		TX_POC_PRE_WRITE,
+	};
+
+
 	if (IS_ERR_OR_NULL(vdd)) {
 		LCD_ERR("no vdd\n");
 		return -EINVAL;
@@ -1124,8 +1130,7 @@ static int poc_write(struct samsung_display_driver_data *vdd, u8 *data, u32 writ
 		ss_set_exclusive_tx_packet(vdd, type, 1);
 
 	/* POC MODE ENABLE */
-	ss_send_cmd(vdd, TX_POC_ENABLE);
-	ss_send_cmd(vdd, TX_POC_PRE_WRITE);
+	ss_send_cmd_batch(vdd, cmds, ARRAY_SIZE(cmds));
 
 	for (pos = write_pos; pos < last_pos; ) {
 		if (!(pos % DEBUG_POC_CNT))
@@ -1235,6 +1240,10 @@ static int poc_read(struct samsung_display_driver_data *vdd, u8 *buf, u32 read_p
 	int pos;
 	int type;
 	int ret = 0;
+	static const enum dsi_cmd_set_type cmds[] = {
+		TX_POC_READ,
+		RX_POC_READ,
+	};
 
 	if (IS_ERR_OR_NULL(vdd)) {
 		LCD_ERR("no vdd\n");
@@ -1319,9 +1328,7 @@ static int poc_read(struct samsung_display_driver_data *vdd, u8 *buf, u32 read_p
 		poc_read_tx_cmds->cmds[0].msg.tx_buf[vdd->poc_driver.read_addr_idx[2]]
 									= pos & 0x0000FF;
 
-		ss_send_cmd(vdd, TX_POC_READ);
-
-		ss_send_cmd(vdd, RX_POC_READ);
+		ss_send_cmd_batch(vdd, cmds, ARRAY_SIZE(cmds));
 
 		read_len = (read_pos + read_size) - pos;	//read length remaining
 		if(read_len > read_length)

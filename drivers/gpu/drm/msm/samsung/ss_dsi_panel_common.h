@@ -1380,6 +1380,8 @@ void ss_set_exclusive_tx_packet(
 		struct samsung_display_driver_data *vdd,
 		enum dsi_cmd_set_type cmd, int pass);
 void ss_set_exclusive_tx_lock_from_qct(struct samsung_display_driver_data *vdd, bool lock);
+int ss_send_cmd_batch(struct samsung_display_driver_data *vdd,
+		      const enum dsi_cmd_set_type *types, int count);
 int ss_send_cmd(struct samsung_display_driver_data *vdd,
 		enum dsi_cmd_set_type cmd);
 int ss_write_ddi_ram(struct samsung_display_driver_data *vdd,

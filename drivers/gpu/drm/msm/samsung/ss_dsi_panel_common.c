@@ -1102,6 +1102,63 @@ error:
 	return -ENOMEM;
 }
 
+int ss_send_cmd_batch(struct samsung_display_driver_data *vdd,
+		      const enum dsi_cmd_set_type *types, int count)
+{
+	struct dsi_panel *panel;
+	struct dsi_display *dsi_display;
+	struct dsi_panel_cmd_set *set;
+	int i, rc;
+
+	if (IS_ERR_OR_NULL(vdd) || !types || count <= 0)
+		return -EINVAL;
+
+	panel = GET_DSI_PANEL(vdd);
+	dsi_display = GET_DSI_DISPLAY(vdd);
+
+	if (!ss_panel_attach_get(vdd))
+		return -EAGAIN;
+
+	if (unlikely(vdd->is_factory_mode) &&
+	    gpio_is_valid(vdd->ub_con_det.gpio) &&
+	    gpio_get_value(vdd->ub_con_det.gpio))
+		return -EAGAIN;
+
+	for (i = 0; i < count; i++) {
+		set = ss_get_cmds(vdd, types[i]);
+
+		if (SS_IS_CMDS_NULL(set))
+			return -EINVAL;
+
+		if (vdd->exclusive_tx.enable && set->exclusive_pass)
+			return -EOPNOTSUPP;
+	}
+
+	mutex_lock(&vdd->vdd_lock);
+
+	if (ss_is_panel_off(vdd) ||
+	    vdd->panel_func.samsung_lvds_write_reg) {
+		rc = -EINVAL;
+		goto unlock;
+	}
+
+	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				DSI_ALL_CLKS, DSI_CLK_ON);
+	if (rc)
+		goto unlock;
+
+	for (i = 0; i < count; i++)
+		dsi_panel_tx_cmd_set(panel, types[i]);
+
+	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				DSI_ALL_CLKS, DSI_CLK_OFF);
+
+unlock:
+	mutex_unlock(&vdd->vdd_lock);
+
+	return rc;
+}
+
 int ss_send_cmd(struct samsung_display_driver_data *vdd,
 		enum dsi_cmd_set_type type)
 {
@@ -5447,6 +5504,15 @@ void ss_read_mtp(struct samsung_display_driver_data *vdd, int addr, int len, int
 void ss_write_mtp(struct samsung_display_driver_data *vdd, int len, u8 *buf)
 {
 	struct dsi_panel_cmd_set *tx_cmds;
+	static const enum dsi_cmd_set_type cmds[] = {
+		TX_LEVEL1_KEY_ENABLE,
+		TX_LEVEL2_KEY_ENABLE,
+		TX_POC_KEY_ENABLE,
+		TX_MTP_WRITE_SYSFS,
+		TX_LEVEL2_KEY_DISABLE,
+		TX_LEVEL1_KEY_DISABLE,
+		TX_LEVEL0_KEY_DISABLE,
+	};
 
 	if (IS_ERR_OR_NULL(vdd)) {
 		LCD_ERR("no vdd");
@@ -5472,15 +5538,7 @@ void ss_write_mtp(struct samsung_display_driver_data *vdd, int len, u8 *buf)
 	tx_cmds->cmds[0].msg.tx_len = len;
 	tx_cmds->cmds[0].msg.tx_buf = buf;
 
-	ss_send_cmd(vdd, TX_LEVEL0_KEY_ENABLE);
-	ss_send_cmd(vdd, TX_LEVEL1_KEY_ENABLE);
-	ss_send_cmd(vdd, TX_LEVEL2_KEY_ENABLE);
-
-	ss_send_cmd(vdd, TX_MTP_WRITE_SYSFS);
-
-	ss_send_cmd(vdd, TX_LEVEL2_KEY_DISABLE);
-	ss_send_cmd(vdd, TX_LEVEL1_KEY_DISABLE);
-	ss_send_cmd(vdd, TX_LEVEL0_KEY_DISABLE);
+	ss_send_cmd_batch(vdd, cmds, ARRAY_SIZE(cmds));
 
 	return;
 }
