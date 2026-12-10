@@ -4,7 +4,7 @@
 
 comment "Pdic samsung features"
 config SEC_SVDM
-	boolean "USB CCIC Notifier using QC PMIC"
+	bool "USB CCIC Notifier using QC PMIC"
 	depends on USB_NOTIFY_LAYER
 	default n
 	help

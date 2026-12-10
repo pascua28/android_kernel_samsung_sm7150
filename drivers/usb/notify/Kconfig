@@ -4,7 +4,7 @@
 
 comment "USB Notify features"
 config USB_HOST_NOTIFY
-	boolean "USB Host notify Driver"
+	bool "USB Host notify Driver"
 	depends on USB_NOTIFY_LAYER
 	help
 	  Android framework needs uevents for usb host operation.
@@ -12,7 +12,7 @@ config USB_HOST_NOTIFY
 	  that is used by usb host or otg.
 
 config USB_NOTIFY_LAYER
-	boolean "USB notify layer"
+	bool "USB notify layer"
 	depends on USB
 	help
 	  Added usb notify layer on gadget,host,otg drivers.
@@ -20,20 +20,20 @@ config USB_NOTIFY_LAYER
           and vbus detect irq.
 
 config USB_NOTIFIER
-	boolean "USB notifier"
+	bool "USB notifier"
 	depends on USB_NOTIFY_LAYER
 	help
 	  Added platform driver to call usb notify.
 	  The usb_notifier.c can be fixed for each models.
 
 config USB_DEBUG_DETAILED_LOG
-	boolean "USB detailed log for debugging"
+	bool "USB detailed log for debugging"
 	depends on USB
 	help
 	  Add detailed log for debugging.
 
 config USB_STORAGE_DETECT
-	boolean "USB storage detect function"
+	bool "USB storage detect function"
 	depends on USB && SCSI
 	depends on USB_STORAGE
 	help
@@ -44,7 +44,7 @@ config USB_STORAGE_DETECT
           in this Kconfig to gather samsung feature about usb host.
 
 config USB_HMT_SAMSUNG_INPUT
-	boolean "USB HMT inputs for samsung hmt devices"
+	bool "USB HMT inputs for samsung hmt devices"
 	depends on HID
 	help
 	  Some samsung smart phones support gear vr.
@@ -52,7 +52,7 @@ config USB_HMT_SAMSUNG_INPUT
           This feature enables special hid input codes.
 
 config USB_EXTERNAL_NOTIFY
-	boolean "USB external notify"
+	bool "USB external notify"
 	depends on USB_NOTIFY_LAYER
 	help
 	  Added usb external notify.
@@ -60,7 +60,7 @@ config USB_EXTERNAL_NOTIFY
 	  to muic and charger.
 
 config USB_NOTIFY_PROC_LOG
-	boolean "USB proc log"
+	bool "USB proc log"
 	depends on USB_NOTIFY_LAYER
 	depends on USB_HOST_NOTIFY
 	help
@@ -69,21 +69,21 @@ config USB_NOTIFY_PROC_LOG
 	  are saved in usblog heap.
 
 config USB_HOST_SAMSUNG_FEATURE
-	boolean "USB Host Samsung Feature"
+	bool "USB Host Samsung Feature"
 	depends on USB
 	help
 	  USB Host Samsung Feature.
 	  It is different from LSI BSP code.
 
 config USB_HW_PARAM
-    boolean "USB H/W Parameter"
+    bool "USB H/W Parameter"
     depends on USB_NOTIFY_LAYER
     help
       Added USB H/W Parameter for DQA Agent.
       You need more works for USB PDIC driver.
 
 config USB_INTERFACE_LPM_LIST
-        boolean "USB interface class lpm Feature"
+        bool "USB interface class lpm Feature"
         depends on USB
         help
           The device needs to support L1 for audio class devices
@@ -91,7 +91,7 @@ config USB_INTERFACE_LPM_LIST
 	  So we will apply L1 mode to the device that has specific interface classes
 
 config USB_CCIC_NOTIFIER_USING_QC
-    boolean "USB CCIC Notifier using QC PMIC"
+    bool "USB CCIC Notifier using QC PMIC"
     depends on USB_NOTIFY_LAYER
     help
       When USB type C model uses QC PMIC without IFPMIC,
