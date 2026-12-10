@@ -162,7 +162,7 @@ config USB_ANDROID_SAMSUNG_COMPOSITE
 	  If you enable this option, android composite will be changed.
 
 config USB_NCM_SUPPORT_MTU_CHANGE
-	boolean "Samsung NCM MTU Change function"
+	bool "Samsung NCM MTU Change function"
 	depends on USB_G_ANDROID
 	help
 	   Provides NCM MTU Change support
@@ -750,7 +750,7 @@ config USB_ANDROID_SAMSUNG_MTP
 	  google mtp will be changed to samsung mtp.
 
 config USB_DUN_SUPPORT
-	boolean "DUN support function"
+	bool "DUN support function"
         depends on USB_F_ACM
 	help
 	  Provides USB modem serial driver.
