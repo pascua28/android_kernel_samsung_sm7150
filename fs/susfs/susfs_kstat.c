@@ -1113,22 +1113,11 @@ static const struct proc_ops kstat_proc_ops = {
 
 static struct proc_dir_entry *kstat_proc_entry;
 
-static bool kstat_tp_registered;
 static bool kstat_krp_registered;
 
 int susfs_kstat_init(void)
 {
 	int rc;
-
-	/* The hooks are armed UNCONDITIONALLY, and that is not cosmetic: the supercall interface
-	 * (CMD_SUSFS_ADD_SUS_KSTAT) can install rules with no /proc node at all, so skipping
-	 * registration when expose_proc=0 silently turned the whole feature into a no-op - rules
-	 * accepted, never applied.  expose_proc decides whether the node exists, nothing else. */
-	rc = register_trace_sys_exit(kstat_sys_exit, NULL);
-	if (rc)
-		pr_warn("register_trace_sys_exit failed %d\n", rc);
-	else
-		kstat_tp_registered = true;
 
 	rc = register_kretprobe(&krp_vfs_getattr);
 	if (rc)
@@ -1151,10 +1140,6 @@ int susfs_kstat_init(void)
 		SUSFS_LOGI("susfs_kstat: /proc node not created (expose_proc=%d lsm=%d)\n",
 			(int)susfs_expose_proc, (int)sus_path_lsm_active());
 	}
-
-	SUSFS_LOGI("kstat armed: %d rules (tp=%d krp=%d proc=%d)\n", nkstat,
-		kstat_tp_registered, kstat_krp_registered,
-		kstat_proc_entry != NULL);
 	return 0;
 }
 
@@ -1164,11 +1149,6 @@ void susfs_kstat_exit(void)
 	if (kstat_krp_registered) {
 		unregister_kretprobe(&krp_vfs_getattr);
 		kstat_krp_registered = false;
-	}
-	if (kstat_tp_registered) {
-		unregister_trace_sys_exit(kstat_sys_exit, NULL);
-		tracepoint_synchronize_unregister();
-		kstat_tp_registered = false;
 	}
 	if (kstat_proc_entry) {
 		proc_remove(kstat_proc_entry);
