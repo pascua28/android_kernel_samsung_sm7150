@@ -166,3 +166,4 @@ config ESE_P3_V2_LSI
 
 source "drivers/nfc/nfc_logger/Kconfig"
 source "drivers/nfc/max32560/Kconfig"
+source "drivers/nfc/sn-nci/Kconfig"

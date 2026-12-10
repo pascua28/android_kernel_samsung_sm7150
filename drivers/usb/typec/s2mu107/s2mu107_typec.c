@@ -4082,7 +4082,7 @@ static int s2mu107_usbpd_irq_init(struct s2mu107_usbpd_data *_data)
 	if (i2c->irq) {
 		ret = request_threaded_irq(i2c->irq, s2mu107_irq_isr,
 				s2mu107_irq_thread,
-				(IRQF_TRIGGER_LOW | IRQF_ONESHOT | IRQF_NO_SUSPEND),
+				(IRQF_TRIGGER_LOW | IRQF_ONESHOT),
 				"s2mu107-usbpd", _data);
 		if (ret < 0) {
 			dev_err(dev, "%s failed to request irq(%d)\n",
