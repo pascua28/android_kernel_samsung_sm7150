@@ -1171,15 +1171,7 @@ enum sus_dirent_style {
 
 static unsigned long sus_path_dirent_arg_buf(struct pt_regs *regs, int style)
 {
-    const struct pt_regs *cregs;
-
-    if (style != SUS_DIRENT_REGSP)
-        return regs_get_kernel_argument(regs, 1);
-
-    cregs = (const struct pt_regs *)regs_get_kernel_argument(regs, 0);
-    if (!cregs)
-        return 0;
-    return cregs->regs[1];
+    return regs_get_kernel_argument(regs, 1);
 }
 
 /* One kretprobe per (layout, argument style) - four in total - with .kp.symbol_name deliberately
@@ -1258,14 +1250,14 @@ struct sus_dirent_candidate {
 static const struct sus_dirent_candidate
 sus_dirent_candidates[SUS_DIRENT_N][SUS_DIRENT_CAND_N] = {
     [SUS_DIRENT_L64] = {
-        {"__arm64_sys_getdents64",      SUS_DIRENT_REGSP},
-        {"__do_sys_getdents64",         SUS_DIRENT_DIRECT},
-        {"__se_sys_getdents64",         SUS_DIRENT_DIRECT},
+        {"SyS_getdents64", SUS_DIRENT_DIRECT},
+        {"sys_getdents64", SUS_DIRENT_DIRECT},
+        {NULL,             SUS_DIRENT_DIRECT},
     },
     [SUS_DIRENT_COMPAT] = {
-        {"__arm64_compat_sys_getdents", SUS_DIRENT_REGSP},
-        {"__do_compat_sys_getdents",    SUS_DIRENT_DIRECT},
-        {"__se_compat_sys_getdents",    SUS_DIRENT_DIRECT},
+        {"compat_SyS_getdents", SUS_DIRENT_DIRECT},
+        {"compat_sys_getdents", SUS_DIRENT_DIRECT},
+        {NULL,                  SUS_DIRENT_DIRECT},
     },
 };
 
