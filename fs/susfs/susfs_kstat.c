@@ -667,7 +667,7 @@ static void kstat_sys_exit(void *data, struct pt_regs *regs, long ret)
 
 	if (ret != 0)
 		return;
-	syscall_get_arguments(current, regs, args);
+	syscall_get_arguments(current, regs, 0, 6, args);
 	nr = syscall_get_nr(current, regs);
 
 	/* The statbuf argument is NOT the same one for every syscall, so the NULL check has to live

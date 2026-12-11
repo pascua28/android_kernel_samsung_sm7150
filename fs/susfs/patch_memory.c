@@ -61,27 +61,16 @@ unsigned long phys_from_virt(unsigned long addr, int *err)
     if (!pte || !pte_present(*pte))
         goto fail;
 
-    return __pte_to_phys(*pte) + (addr & ~PAGE_MASK);
+    return ((unsigned long)pte_pfn(*pte) << PAGE_SHIFT) +
+       offset_in_page(addr);
 
 fail:
     *err = -ENOENT;
     return 0;
 }
 
-/* dcache/icache flush: 5.14+ replaced __flush_dcache_area/__flush_icache_range
- * with dcache_clean_inval_poc / caches_clean_inval_pou. */
-#if KSU_NEW_DCACHE_FLUSH
-#define ksu_flush_dcache(start, sz)                                                    \
-    ({                                                                                 \
-        unsigned long __start = (start);                                               \
-        unsigned long __end = __start + (sz);                                          \
-        dcache_clean_inval_poc(__start, __end);                                        \
-    })
-#define ksu_flush_icache(start, end) caches_clean_inval_pou
-#else
 #define ksu_flush_dcache(start, sz) __flush_dcache_area((void *)start, sz)
-#define ksu_flush_icache(start, end) __flush_icache_range
-#endif
+#define ksu_flush_icache(start, end) flush_icache_range
 
 struct patch_text_info {
     void *dst;
@@ -106,7 +95,7 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
     }
 
     map = (void *)set_fixmap_offset(FIX_TEXT_POKE0, phy);
-    ret = (int)copy_to_kernel_nofault(map, src, len);
+    ret = probe_kernel_write(map, src, len);
     clear_fixmap(FIX_TEXT_POKE0);
 
     if (!ret) {
