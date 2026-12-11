@@ -62,6 +62,18 @@ out:
 	return ret < 0 ? ret : dst - (end - size);
 }
 
+static int boot_config_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, boot_config_proc_show, NULL);
+}
+
+static const struct file_operations boot_config_proc_fops = {
+	.open		= boot_config_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static int __init proc_boot_config_init(void)
 {
 	int len;
@@ -82,7 +94,7 @@ static int __init proc_boot_config_init(void)
 		}
 	}
 
-	proc_create_single("bootconfig", 0, NULL, boot_config_proc_show);
+	proc_create("bootconfig", 0, NULL, &boot_config_proc_fops);
 
 	return 0;
 }
