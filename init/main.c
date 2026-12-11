@@ -380,7 +380,7 @@ static void __init setup_boot_config(void)
 	if (boot_config_checksum((unsigned char *)data, size) != csum)
 		return;
 
-	copy = memblock_alloc(size + 1, SMP_CACHE_BYTES);
+	copy = phys_to_virt(memblock_alloc(size + 1, SMP_CACHE_BYTES));
 	if (!copy) {
 		pr_err("Failed to allocate memory for boot config\n");
 		return;
