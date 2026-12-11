@@ -106,6 +106,10 @@ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
     }
 
     map = (void *)set_fixmap_offset(FIX_TEXT_POKE0, phy);
+
+    if (len > PAGE_SIZE - (phy & ~PAGE_MASK))
+        return -EINVAL;
+
     ret = probe_kernel_write(map, src, len);
     clear_fixmap(FIX_TEXT_POKE0);
 
