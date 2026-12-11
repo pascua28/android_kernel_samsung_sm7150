@@ -194,8 +194,12 @@
 		scsi_prot_op_name(SCSI_PROT_READ_PASS),		\
 		scsi_prot_op_name(SCSI_PROT_WRITE_PASS))
 
+#ifdef CONFIG_DEBUG_KERNEL
 const char *scsi_trace_parse_cdb(struct trace_seq*, unsigned char*, int);
 #define __parse_cdb(cdb, len) scsi_trace_parse_cdb(p, cdb, len)
+#else
+#define __parse_cdb(cdb, len) "CDB decoding disabled"
+#endif
 
 TRACE_EVENT(scsi_dispatch_cmd_start,
 
