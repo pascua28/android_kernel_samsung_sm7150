@@ -69,7 +69,10 @@ fail:
     return 0;
 }
 
-#define ksu_flush_dcache(start, sz) __flush_dcache_area((void *)start, sz)
+extern void ksu_flush_dcache_area(void *addr, size_t len);
+
+#define ksu_flush_dcache(start, sz) \
+    ksu_flush_dcache_area((void *)start, sz)
 #define ksu_flush_icache(start, end) flush_icache_range
 
 struct patch_text_info {
