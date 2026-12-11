@@ -521,7 +521,7 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
         ret = ksu_lsm_hook_insert_scall(hook);
         goto out_unlock;
 #else
-        heads_addr = find_kernel_symbol_exact("security_hook_heads");
+        heads_addr = (unsigned long)&security_hook_heads;
         if (!heads_addr) {
             pr_err("lsm_hook: failed to resolve security_hook_heads\n");
             ret = -ENOENT;

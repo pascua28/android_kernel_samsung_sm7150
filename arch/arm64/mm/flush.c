@@ -100,3 +100,11 @@ void arch_invalidate_pmem(void *addr, size_t size)
 }
 EXPORT_SYMBOL_GPL(arch_invalidate_pmem);
 #endif
+
+extern void __flush_dcache_area(void *addr, size_t len);
+
+void ksu_flush_dcache_area(void *addr, size_t len)
+{
+    __flush_dcache_area(addr, len);
+}
+EXPORT_SYMBOL_GPL(ksu_flush_dcache_area);
