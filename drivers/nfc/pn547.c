@@ -31,7 +31,6 @@
 #include <linux/miscdevice.h>
 #include <linux/spinlock.h>
 #include "pn547.h"
-#include <linux/pm_wakeup.h>
 #include <linux/of_gpio.h>
 #ifdef CONFIG_NFC_PN547_CLOCK_REQUEST
 #include <mach/msm_xo.h>
@@ -88,7 +87,6 @@ struct pn547_dev {
 	atomic_t irq_enabled;
 	atomic_t read_flag;
 	bool cancel_read;
-	struct wakeup_source nfc_wake_lock;
 	struct clk *nfc_clock;
 	int i2c_probe;
 	struct   clk *clk;
@@ -137,17 +135,14 @@ static irqreturn_t pn547_dev_irq_handler(int irq, void *dev_id)
 
 	/* Wake up waiting readers */
 	atomic_set(&pn547_dev->read_flag, 1);
-	wake_up(&pn547_dev->read_wq);
 
 	NFC_LOG_REC("irq handler called\n");
 
-	__pm_wakeup_event(&pn547_dev->nfc_wake_lock, 2*HZ);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t pn547_wake_irq_handler(int irq, void *dev_id)
 {
-	__pm_wakeup_event(&pn547_dev->nfc_wake_lock, 2*HZ);
 	NFC_LOG_REC("clk req irq handler called\n");
 	return IRQ_HANDLED;
 }
@@ -1680,7 +1675,6 @@ static int pn547_probe(struct i2c_client *client, const struct i2c_device_id *id
 	gpio_direction_output(pn547_dev->iso_rst_gpio, 0);
 #endif
 	i2c_set_clientdata(client, pn547_dev);
-	wakeup_source_init(&pn547_dev->nfc_wake_lock, "nfc_wake_lock");
 #ifdef CONFIG_NFC_PN547_CLOCK_REQUEST
 	pn547_dev->wq_clock = create_singlethread_workqueue("nfc_wq");
 	if (!pn547_dev->wq_clock) {
@@ -1809,7 +1803,6 @@ err_request_irq_failed:
 err_create_workqueue:
 #endif
 	misc_deregister(&pn547_dev->pn547_device);
-	wakeup_source_trash(&pn547_dev->nfc_wake_lock);
 err_misc_register:
 	mutex_destroy(&pn547_dev->read_mutex);
 #ifdef CONFIG_NFC_PN547_CLOCK_REQUEST
@@ -1845,7 +1838,6 @@ static int pn547_remove(struct i2c_client *client)
 	NFC_LOG_INFO("removing pn547 driver\n");
 	pn547_dev = i2c_get_clientdata(client);
 
-	wakeup_source_trash(&pn547_dev->nfc_wake_lock);
 	free_irq(client->irq, pn547_dev);
 	misc_deregister(&pn547_dev->pn547_device);
 	mutex_destroy(&pn547_dev->read_mutex);
