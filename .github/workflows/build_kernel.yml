@@ -70,7 +70,8 @@ jobs:
           bash build.sh \
             "${{ matrix.device.name }}" \
             "${{ matrix.device.device2 }}" \
-            "${{ matrix.device.soc }}"
+            "${{ matrix.device.soc }}" \
+            "${{ needs.prepare.outputs.release_ts }}"
 
       - name: Generate release notes
         if: matrix.device.name == 'a71'
@@ -94,6 +95,15 @@ jobs:
         with:
           name: PrimeKernel-${{ matrix.device.name }}-${{ needs.prepare.outputs.release_ts }}
           path: AnyKernel3/
+
+      - name: Upload SUSFS KSU module
+        if: matrix.device.name == 'a71'
+        uses: actions/upload-artifact@v5
+        with:
+          name: susfs-module
+          path: susfs4ksu-lkm-${{ needs.prepare.outputs.release_ts }}.zip
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload A71 images
         if: matrix.device.name == 'a71'
@@ -151,5 +161,6 @@ jobs:
             artifacts/*.zip
             artifacts/a71/boot-a71.img
             artifacts/a71/dtbo-a71.img
+            artifacts/susfs-module/*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

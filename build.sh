@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 
 set -euo pipefail
 
@@ -6,6 +6,7 @@ KERNEL_DIR=$(pwd)
 DEVICE="$1"
 DEVICE2="$2"
 SOC="$3"
+RELEASE_TS="$4"
 
 build_kernel() {
     echo "-----------------------------------------------"
@@ -89,6 +90,28 @@ build_boot() {
         --output boot-$DEVICE.img
 }
 
+
+prepare_susfs() {
+    echo "-----------------------------------------------"
+    echo "Preparing SUSFS KSU module..."
+    echo "-----------------------------------------------"
+
+    cd "$KERNEL_DIR/susfs-module"
+
+    mv "$KERNEL_DIR/out/fs/susfs/susfs_guard_lkm.ko" \
+        lkm/susfs_guard_lkm.ko
+
+    llvm-strip -d lkm/susfs_guard_lkm.ko
+    rm lkm/placeholder
+
+    zip -r -X \
+        "$KERNEL_DIR/susfs4ksu-lkm-${RELEASE_TS}.zip" \
+        . \
+        -x "*.git*"
+
+    cd "$KERNEL_DIR"
+}
+
 prepare_ak3() {
     cd AnyKernel3/
 
@@ -108,5 +131,6 @@ build_dtb
 build_dtbo
 if [[ "$DEVICE" == "a71" ]]; then
     build_boot
+    prepare_susfs
 fi
 prepare_ak3
