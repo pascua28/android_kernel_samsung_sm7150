@@ -58,8 +58,8 @@ jobs:
 
       - name: Download latest Google clang
         run: |
-          wget -O llvm.tar.gz https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz
-          mkdir llvm-22; cd llvm-22
+          wget -O llvm.tar.gz https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz
+          mkdir llvm-23; cd llvm-23
           tar -xf ../llvm.tar.gz
           rm ../llvm.tar.gz
           cd ..
