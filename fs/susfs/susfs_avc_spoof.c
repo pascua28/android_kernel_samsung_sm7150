@@ -1,89 +1,51 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * susfs_avc_spoof.c - hide the KernelSU su domain from SELinux AVC audit logs (SUSFS AVC_LOG_SPOOFING), LKM port: upstream
- * prints a priv_app context in place of the su domain, hiding the "denied { ... } tcontext=u:r:su:s0" lines that root-hiding
- * detectors grep for.  Rewriting tsid in place makes the hooked function's own security_sid_to_context() emit the priv_app
- * context - equivalent to upstream's string swap.  The sids are resolved at init time (process context) via EXPORT_SYMBOL
- * security_secctx_to_secid(), with module_param overrides; interface is /proc/susfs_avc_spoof (write "1"/"0", read to query).
+ * susfs_avc_spoof.c - hide the KernelSU su domain from SELinux AVC audit logs
+ * (SUSFS AVC_LOG_SPOOFING), LKM port.  This file is the F layer: it owns the
+ * hook object, the /proc interface and the supercall, and drives the policy
+ * layer for arm/disarm.  The decision itself lives in susfs_avc_policy.c, the
+ * state in susfs_avc_data.c.
  */
 #include <linux/module.h>
-#include <linux/kprobes.h>
 #include <linux/security.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <linux/string.h>
 #include <linux/cred.h>	/* current_uid(), control-node gate */
+#include <linux/version.h>	/* LINUX_VERSION_CODE: slow_avc_audit() lost its leading `state` in 6.4 */
 #include "susfs_abi.h"
 #include "susfs_log.h"
-#include "susfs.h"	/* susfs_expose_proc */
+#include "sus_path.h"
+#include "susfs_avc_spoof.h"
+#include "susfs_avc_policy.h"
+#include "susfs_control.h"
+#include "susfs_hooks.h"
+#include "ksu_allow_gate.h"	/* the control-node gate is su's own */
 
-/* module_param overrides for the two domains: the default su domain is the SukiSU variant ("ksu"), stock
- * KernelSU uses "su".  The sid is resolved at init time via security_secctx_to_secid(). */
+/* Input configuration belongs to the adapter. As before, changing a parameter
+ * after init changes its text only; resolved SIDs stay fixed for this load. */
 static char avc_su_ctx[128] = "u:r:ksu:s0";
 static char avc_priv_app_ctx[128] = "u:r:priv_app:s0:c512,c768";
 module_param_string(avc_su_ctx, avc_su_ctx, sizeof(avc_su_ctx), 0644);
-module_param_string(avc_priv_app_ctx, avc_priv_app_ctx, sizeof(avc_priv_app_ctx), 0644);
+module_param_string(avc_priv_app_ctx, avc_priv_app_ctx,
+		    sizeof(avc_priv_app_ctx), 0644);
 
-static u32 avc_su_sid;
-static u32 avc_priv_app_sid;
-static bool avc_spoof_enabled;
-static bool avc_registered;
-
-/* slow_avc_audit(state, ssid, tsid, tclass, requested, audited, denied, result, a): tsid is arg #3
- * (regs->regs[2]), a u32 in the low bits.  avc_audit_post_callback is static and LTO-inlined into
- * slow_avc_audit (noinline), so its kallsyms symbol is a leftover; slow_avc_audit has a real out-of-line copy.
- * This handler runs in interrupt context (no sleep), so it only rewrites the register. */
-static atomic_t avc_hit_count = ATOMIC_INIT(0);
-static atomic_t avc_enter_count = ATOMIC_INIT(0);
-
-static int avc_audit_post_pre(struct kprobe *kp, struct pt_regs *regs)
-{
-	u32 tsid = (u32)regs->regs[2];
-
-	atomic_inc(&avc_enter_count);
-	/* avc_su_sid == 0 means security_secctx_to_secid() failed (see init); a failed resolution must not
-	 * turn "sid 0" into a match. */
-	if (!avc_su_sid || tsid != avc_su_sid)
-		return 0;
-	atomic_inc(&avc_hit_count);
-	regs->regs[2] = avc_priv_app_sid;
-	return 0;
-}
-
-static struct kprobe kp_avc = {
-	.symbol_name = "slow_avc_audit",
-	.pre_handler = avc_audit_post_pre,
+static struct susfs_hook susfs_avc_hook = {
+	.owner = "avc_spoof",
+	.name = "slow_avc_audit",
+	.target = SUSFS_HOOK_TARGET_AVC_AUDIT,
+	.pre = susfs_avc_pre_consumer,
 };
-
-static int avc_register(void)
-{
-	int rc;
-
-	if (avc_registered)
-		return 0;
-	rc = register_kprobe(&kp_avc);
-	if (rc)
-		return rc;
-	avc_registered = true;
-	SUSFS_LOGI("susfs_avc_spoof: hook installed (slow_avc_audit)\n");
-	return 0;
-}
-
-static void avc_unregister(void)
-{
-	if (!avc_registered)
-		return;
-	unregister_kprobe(&kp_avc);
-	avc_registered = false;
-	SUSFS_LOGI("susfs_avc_spoof: hook removed\n");
-}
 
 static int avc_proc_show(struct seq_file *m, void *v)
 {
+	struct susfs_avc_status status;
+
+	susfs_avc_status_read(&status);
 	seq_printf(m, "%d (su_sid=%u priv_app_sid=%u enter=%d hits=%d)\n",
-		   avc_spoof_enabled ? 1 : 0, avc_su_sid, avc_priv_app_sid,
-		   atomic_read(&avc_enter_count), atomic_read(&avc_hit_count));
+		   status.enabled ? 1 : 0, status.su_sid,
+		   status.priv_app_sid, status.enter, status.hits);
 	return 0;
 }
 
@@ -91,7 +53,7 @@ static int avc_proc_open(struct inode *inode, struct file *file)
 {
 	/* 0777 is deliberate (the ENOENT contract comes from sus_path's hidden set, not from the mode), so
 	 * refuse non-root callers here too - see the note in susfs_enable_log.c's log_proc_open(). */
-	if (current_uid().val != 0)
+	if (!susfs_control_visible())
 		return -ENOENT;
 	return single_open(file, avc_proc_show, NULL);
 }
@@ -102,31 +64,29 @@ static ssize_t avc_proc_write(struct file *file, const char __user *buf,
 	char c;
 	int rc = 0;
 
-	if (current_uid().val != 0)
+	if (!susfs_control_visible())
 		return -ENOENT;
 
 	if (copy_from_user(&c, buf, 1))
 		return -EFAULT;
 
-	if (c == '1') {
-		if (!avc_spoof_enabled) {
-			rc = avc_register();
-			if (!rc)
-				avc_spoof_enabled = true;
-		}
-	} else if (c == '0') {
-		avc_unregister();
-		avc_spoof_enabled = false;
-	} else {
+	if (c != '1' && c != '0') {
 		/* Only '0' and '1' are the protocol. */
 		return -EINVAL;
 	}
+	rc = susfs_avc_set_enabled(&susfs_avc_hook, c == '1');
 
-	if (rc)
+	if (rc) {
 		pr_warn("avc_spoof: enable failed %d\n", rc);
+		/* Reported to the writer: a switch that did not take effect must not come back as a
+		 * complete write.  Success still returns len, the same contract kstat_proc_write()
+		 * states for its own commands. */
+		return rc;
+	}
 	return len;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 static const struct proc_ops avc_proc_ops = {
 	.proc_open = avc_proc_open,
 	.proc_read = seq_read,
@@ -134,30 +94,43 @@ static const struct proc_ops avc_proc_ops = {
 	.proc_lseek = seq_lseek,
 	.proc_release = single_release,
 };
+#else
+static const struct file_operations avc_proc_ops = {
+	.owner   = THIS_MODULE,
+	.open    = avc_proc_open,
+	.read    = seq_read,
+	.write   = avc_proc_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+#endif
 
 static struct proc_dir_entry *avc_proc_entry;
 
 int susfs_avc_spoof_init(void)
 {
 	int err;
+	u32 su_sid = 0, priv_app_sid = 0;
 
-	err = security_secctx_to_secid(avc_su_ctx, strlen(avc_su_ctx), &avc_su_sid);
+	err = security_secctx_to_secid(avc_su_ctx, strlen(avc_su_ctx), &su_sid);
 	if (err) {
-		pr_warn("avc_spoof: secctx_to_secid(%s) failed %d\n", avc_su_ctx, err);
-		avc_su_sid = 0;
+		pr_warn("avc_spoof: secctx_to_secid(%s) failed %d\n",
+			avc_su_ctx, err);
+		su_sid = 0;
 	}
 	err = security_secctx_to_secid(avc_priv_app_ctx, strlen(avc_priv_app_ctx),
-				       &avc_priv_app_sid);
+				       &priv_app_sid);
 	if (err) {
 		pr_warn("avc_spoof: secctx_to_secid(%s) failed %d\n",
 			avc_priv_app_ctx, err);
-		avc_priv_app_sid = 0;
+		priv_app_sid = 0;
 	}
 	SUSFS_LOGI("avc_spoof: su_sid=%u (%s), priv_app_sid=%u (%s)\n",
-		avc_su_sid, avc_su_ctx, avc_priv_app_sid, avc_priv_app_ctx);
+		su_sid, avc_su_ctx, priv_app_sid, avc_priv_app_ctx);
+	susfs_avc_policy_init(su_sid, priv_app_sid);
 
-	/* Only the /proc node is optional: avc_register() installs the hook whenever the feature is switched
-	 * on, supercall included.  0777 so DAC passes and sus_path's LSM layer gets to answer ENOENT. */
+	/* Only the /proc node is optional: susfs_avc_set_enabled() installs the hook whenever the feature is
+	 * switched on, supercall included.  0777 so DAC passes and sus_path's LSM layer gets to answer ENOENT. */
 	if (susfs_control_node_allowed()) {
 		avc_proc_entry = proc_create("susfs_avc_spoof", 0777, NULL,
 					     &avc_proc_ops);
@@ -174,8 +147,10 @@ int susfs_avc_spoof_init(void)
 
 void susfs_avc_spoof_exit(void)
 {
-	avc_unregister();
-	avc_spoof_enabled = false;
+	/* One critical section for "no more registrations" and the disarm: a /proc write holds no
+	 * module reference and can be inside avc_proc_write() right now. */
+	susfs_avc_unregister_for_exit(&susfs_avc_hook);
+
 	if (avc_proc_entry) {
 		proc_remove(avc_proc_entry);
 		avc_proc_entry = NULL;
@@ -192,21 +167,9 @@ void susfs_avc_spoof_supercall(void __user **arg)
 		goto out;
 	}
 
-	if (info.enabled) {
-		if (!avc_spoof_enabled) {
-			int rc = avc_register();
-
-			if (rc) {
-				info.err = rc;
-				goto out;
-			}
-			avc_spoof_enabled = true;
-		}
-	} else {
-		avc_unregister();
-		avc_spoof_enabled = false;
-	}
-	info.err = 0;
+	info.err = susfs_avc_set_enabled(&susfs_avc_hook, info.enabled);
+	if (info.err)
+		goto out;
 	SUSFS_LOGI("avc_spoof: %s (supercall)\n", info.enabled ? "enabled" : "disabled");
 out:
 	/* upstream writes back only ->err for input-type commands */

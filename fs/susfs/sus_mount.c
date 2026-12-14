@@ -12,31 +12,22 @@
  * KSU-range id, under the same domain gate.  struct mount / real_mount() come from the
  * private fs/mount.h (its includes are all public headers, so -I$(srctree)/fs is enough).
  *
- * HOW THE ID RANGE IS PRODUCED: upstream ADDS an allocator
- * (susfs_alloc_non_unshare_ksu_vfsmnt(): ida_alloc_min(&mnt_id_ida,
- * DEFAULT_KSU_MNT_ID, GFP_KERNEL), patch:676-693) and SWAPS THE CALL SITES in
- * vfs_create_mount()/clone_mnt() (patch:764, 800); mnt_alloc_id() itself is never
- * patched.  This LKM patches no kernel text, so the stock allocator (plain ida_alloc,
- * smallest free id) kept handing out small ids - measured on device: 91..39693 - and the
- * fixed 2e9 threshold could never match, i.e. the feature was 100% OFF.
- * sus_mount_mark_ksu_mounts() therefore walks the current namespace at enable time (and
- * at load) and gives every KSU-looking mount a REAL id from the release's own allocator:
- * < 6.18 ida_alloc_range(&mnt_id_ida, DEFAULT_KSU_MNT_ID, INT_MAX - 1, GFP_KERNEL);
- * >= 6.18 __xa_alloc(&mnt_id_xa, &id, NULL, XA_LIMIT(DEFAULT_KSU_MNT_ID, INT_MAX - 1),
- * GFP_KERNEL) under xa_lock().
+ * The LKM hooks all three show functions with a kprobe pre_handler and returns
+ * early (regs->pc = x30) when the mount id is in the KSU range - but only for
+ * non-su/ksu processes, mirroring upstream's domain gate: the su domain must
+ * keep seeing its own mounts or su tooling (zygisk in post-fs-data, ksud)
+ * breaks.  struct mount / real_mount() come from the private fs/mount.h (its
+ * includes are all public headers, so -I$(srctree)/fs is enough).
  *
- * A hand-made id is not an option: mnt_free_id() gives the id back to that same
- * allocator when the mount finally goes away (ida_free(), fs/namespace.c:251 on 6.12;
- * xa_erase(), :242 on 6.18), so an invented number makes lib/idr.c:523-525 fire
- * WARN(1, "ida_free called for id=%d which is not allocated.") plus a stack dump on
- * umount - exactly the trace a root detector greps for.  Upstream is under the same
- * constraint and short-circuits the free for its fake ids (patch:582-588); mnt_free_id()
- * is static + LTO-inlined here, so it cannot be patched.  6.18's erase is by index with
- * no such check (so the WARN is a < 6.18 concern); what both share is that the id must
- * not be one the allocator can hand to another mount.  Degradation is fail-closed: unless
- * ALL of the release's allocator symbols are reachable nothing is marked, min_mnt_id
- * stays false, and each missing piece is named in a pr_warn - on 6.18 the loader counts
- * as a source (see the allocator state below).
+ * HOW THE ID RANGE IS PRODUCED (this is the part that used to be missing):
+ * upstream gets KSU mounts into that range by ADDING an allocator
+ * (susfs_alloc_non_unshare_ksu_vfsmnt(), which calls
+ * ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL), patch:676-693) and
+ * SWAPPING THE CALL SITES in vfs_create_mount()/clone_mnt() (patch:764, 800);
+ * mnt_alloc_id() itself is never patched.  The LKM does not patch kernel text
+ * at all, so its stock allocator (plain ida_alloc, smallest free id) keeps
+ * handing out small ids - measured on device: 91..39693, so the old fixed 2e9
+ * threshold could never match and the feature was 100% OFF.
  *
  * A mount is one of ours when mnt_devname contains "/data/adb/" (KSU/module bind mounts)
  * or the mount POINT - d_path() of {mnt, mnt_root}, the path show_mountinfo() prints - is
@@ -44,27 +35,81 @@
  * are never restored on disable, matching upstream, where an id is assigned once at mount
  * time and stays for the mount's lifetime.
  *
- * IDENTITY, not a wider scan: KernelSU mounts into the ZYGOTE's namespace, the one every
- * app is forked into, and the same filesystem is a different mount OBJECT there, with an
- * id of its own - measured on this device: the meta-overlayfs mount is id 2000000000 in
- * the init namespace and id 1111 in the zygote's.  Marking is what creates the big id, so
- * it can only cover namespaces that already existed, and the id test alone then hid the
- * line in one view while the app's own mount table - the one a checker reads - still
- * showed it.  Sweeping every namespace from the task list would mean walking another
- * namespace's mount list, which a foreign namespace mutates while we walk it; instead the
- * scan remembers the mount's identity (superblock device + root inode, plus a path-shaped
- * source string) and the hide hooks accept identity as well as a KSU-range id, learning
- * an id into the id -> shown-id mapping when they hide by identity.
+ * The new id is a REAL id taken from the kernel's own mnt_id_ida:
+ *   ida_alloc_range(&mnt_id_ida, DEFAULT_KSU_MNT_ID, INT_MAX - 1, GFP_KERNEL)
+ * NOT an invented number.  That is not a style choice.  mnt_free_id()
+ * (fs/namespace.c:136-139) unconditionally calls ida_free(&mnt_id_ida,
+ * mnt->mnt_id) when the mount finally goes away, so a hand-made id makes
+ * lib/idr.c:523-525 fire WARN(1, "ida_free called for id=%d which is not
+ * allocated.") on umount - and a WARN plus stack dump in dmesg is exactly the
+ * kind of trace a root detector greps for, i.e. worse than the feature doing
+ * nothing.  Upstream is under the same constraint and short-circuits the free
+ * for its fake ids (patch:582-588); mnt_free_id() is static + LTO-inlined on
+ * this kernel, so we cannot patch it - owning the id for real is the fix.
  *
- * Known blind spots: overlayfs mounts KernelSU places on
- * /system have d_path "/system" and mnt_devname "overlay", so they are NOT recognised
- * (only intercepting vfs_create_mount()/clone_mnt() by su domain would catch those); and
- * only the enabling process's namespace is scanned - one cloned later gets fresh small ids
- * from the stock allocator (upstream covers that in clone_mnt() with CL_COPY_MNT_NS,
- * patch:789-810).
+ * Degradation: if mnt_id_ida / ida_alloc_range / ida_free cannot ALL be
+ * resolved, nothing is marked at all.  min_mnt_id then stays false, the feature
+ * does nothing, and every missing symbol is named in a pr_warn.  Falling back to
+ * a self-made id is deliberately NOT an option (see the WARN above).
+ *
+ * A mount is recognised by either of:
+ *   - mnt_devname contains "/data/adb/" (KSU/module bind mounts, whose source is
+ *     the file under /data/adb/modules/...);
+ *   - the mount POINT - d_path() of {mnt, mnt_root}, i.e. the same path
+ *     show_mountinfo() prints - is under /data/adb (catches meta-overlayfs, whose
+ *     source is a loop device: "/dev/block/loop48
+ *     /data/adb/modules/meta-overlayfs/mnt ext4 rw,...").
+ * Marked ids are never restored on disable, matching upstream, where an id is
+ * assigned once at mount time and stays for the mount's lifetime.
+ *
+ * ---- the namespace that matters, and why identity is remembered as well
+ *
+ * KernelSU mounts module content into the ZYGOTE's mount namespace, because that
+ * is the namespace every app is forked into.  The same filesystem is therefore a
+ * different mount OBJECT there, with an id of its own - measured on this device:
+ * /data/adb/modules/meta-overlayfs/mnt is id 2000000000 in the init namespace and
+ * id 1111 in the zygote's.  Marking is what creates the big id, so it could only
+ * cover the namespaces that existed when it ran; the id test alone then hid the
+ * line in one view and left it in the app's own mount table - the one a checker
+ * actually reads.
+ *
+ * The fix is identity, not a wider scan: sweeping every namespace from the task
+ * list would mean walking mount tables that other tasks are mounting into and
+ * unmounting from, under the protocol fs/mount.h documents for that
+ * (namespace_sem for read plus ns_lock).  Below 6.12 only the ns_lock half of it
+ * is reachable from a module, because namespace_sem is static in fs/namespace.c -
+ * a foreign namespace mounts and unmounts while we walk it, which is exactly the
+ * class of thing that takes a device down.  From 6.12 the tree is guarded by
+ * namespace_sem instead and its ADDRESS is resolved at load time, so a walk is
+ * possible - but only of the one namespace nobody can be in yet, the copy
+ * copy_mnt_ns() has just built for the calling task (see the clone section
+ * below).  Everything else stays identity based: the mount's IDENTITY is
+ * remembered by the scan that already runs safely in the caller's namespace:
+ *
+ *   - superblock device + root dentry (both belong to the filesystem, so the same
+ *     filesystem mounted in the zygote is matched), plus a path-shaped source
+ *     string for equality;
+ *   - the hide hooks accept identity as well as a KSU-range id, and hiding an
+ *     identity-matched mount learns its id into the same id -> shown-id mapping, so
+ *     fdinfo/statx keep naming a mount line the caller can still see.
+ *
+ * Known blind spots of the scan:
+ *   - overlayfs mounts that KernelSU places on /system have d_path "/system"
+ *     and mnt_devname "overlay", so they are NOT recognised; only intercepting
+ *     vfs_create_mount()/clone_mnt() by su domain (upstream's group (1)) would
+ *     catch those;
+ *   - only the mount namespace of the process that enables the feature is
+ *     scanned; a mount namespace cloned later (copy_mnt_ns()/unshare()) gets
+ *     fresh small ids from the stock allocator (upstream handles that in
+ *     clone_mnt() with CL_COPY_MNT_NS, patch:789-810).  It is not left
+ *     uncovered: the copy_mnt_ns() probe walks the namespace it has just built
+ *     and learns those ids (sus_mount_learn_ns() below 6.12,
+ *     sus_mount_learn_ns_walk() from 6.12 on), while the mount LINES in it are
+ *     hidden by identity - which is what the note above this list is about.
  */
 #include <linux/module.h>
 #include <linux/kprobes.h>
+#include <linux/kernel.h>  /* clamp_t()/DIV_ROUND_UP() for the pass cap */
 #include <linux/fs.h>
 #include <linux/seq_file.h>
 #include <linux/stat.h>     /* struct statx (stx_mnt_id) */
@@ -75,6 +120,7 @@
 #include <linux/percpu.h>
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
+#include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/mm.h>		/* kvmalloc()/kvfree() for the keep-list staging buffers */
 #include <linux/string.h>
@@ -101,22 +147,33 @@
 #include "symbol_resolver.h"
 #include "susfs_abi.h"
 #include "susfs_log.h"
-#include "susfs.h"	/* module-wide declarations */
+#include "sus_mount.h"
+#include "sus_path.h"
+#include "susfs_control.h"
+#include "susfs_helpers.h"
+#include "sus_mount_identity.h"
+#include "sus_mount_identity_data.h"
+#include "sus_mount_idmap.h"
+#include "sus_mount_policy.h"
+#include "sus_mount_view.h"
+#include "sus_mount_prefix.h"
+
+/* F keeps the rescan counter and the sysfs truncation reserve; the records are in D. */
+#define SUS_MOUNT_KEEP_TRUNC_RESERVE (SUS_MOUNT_KEEP_LEN + 64)
+static atomic_t n_keep_rescans = ATOMIC_INIT(0);
+#include "sus_mount_ns_iter.h"
+#include "ksu_allow_gate.h"	/* the control-node gate is su's own */
+#include "susfs_kprobe.h"
+#include "susfs_hooks.h"
 
 /* ---- the "which mounts are ours" prefix list: state ----
  * Up here, not next to the control surface further down, because mount_stat() between
  * the two reports the list length and the rescan count - and declaring it below its
  * first use would be a compile error, not a style issue. */
-#define SUS_MOUNT_KEEP_MAX 8
-#define SUS_MOUNT_KEEP_LEN 128
-#define SUS_MOUNT_KEEP_CMDLINE (SUS_MOUNT_KEEP_MAX * (SUS_MOUNT_KEEP_LEN + 2) + 32)
-
-static char mount_keep[SUS_MOUNT_KEEP_MAX][SUS_MOUNT_KEEP_LEN];
-static int n_mount_keep;
-static DEFINE_SPINLOCK(mount_keep_lock);
-static const char *const mount_keep_default = "/data/adb/";
-static atomic_t n_keep_rescans = ATOMIC_INIT(0);
-
+/* 64 prefixes (the list used to stop at 8, which a container setup outgrows quickly).  One write to
+ * the control node may carry a whole list - it is bounded by SUS_MOUNT_KEEP_CMDLINE, i.e. 8352 bytes,
+ * which is 64 entries of a 128-byte prefix - and the static cost of the two buffers below is roughly
+ * 16 KB. */
 /* How many of the three mount-table hooks (show_vfsstat / show_mountinfo /
  * show_vfsmnt) are armed; 3 is healthy.  1 or 2 means the feature hides fewer files
  * than it says, which must be visible rather than inferred (see
@@ -152,51 +209,35 @@ module_param_string(su_ctx, param_su_ctx, sizeof(param_su_ctx), 0644);
 
 static u32 su_sid;
 
-/* The kernel's own mount-id allocator, resolved at init.
- *
- * < 6.18: `static DEFINE_IDA(mnt_id_ida)` in fs/namespace.c (6.12:70), the out-of-line
- * ida_alloc_range() (lib/idr.c:380 - ida_alloc_min() is only a header inline over it and has
- * no kallsyms entry, do not try to resolve that one), and ida_free() as a corroborating check
- * only: the paired free is the kernel's own mnt_free_id() (6.12 fs/namespace.c:249-251).
- *
- * >= 6.18 (android17-6.18): that ida is GONE - fs/namespace.c:79 is
- * `static DEFINE_XARRAY_FLAGS(mnt_id_xa, XA_FLAGS_ALLOC);`, mnt_alloc_id() is
- * `xa_lock(); __xa_alloc(&mnt_id_xa, &mnt->mnt_id, mnt, XA_LIMIT(1, INT_MAX), GFP_KERNEL);
- * xa_unlock();` (:228-238), mnt_free_id() is `xa_erase(&mnt_id_xa, mnt->mnt_id);` (:240-243).
- * The erase is by index with no "not allocated" check, so the WARN rationale above is a
- * < 6.18 concern; what both share is that the id must genuinely be OURS - one the allocator
- * will not hand to another mount - and that the kernel erases it itself, we never free a used
- * id.  There is no usable export for that allocator and `mnt_id_xa` is file-static, so the
- * addresses come from kallsyms by name (see the extern block below). */
+/* The kernel's own mount-id allocator, resolved at init.  Below 6.18 that is the
+ * ida:
+ *   - mnt_id_ida: `static DEFINE_IDA(mnt_id_ida)` in fs/namespace.c:68 (data
+ *     symbol; exactly one definition in the tree);
+ *   - ida_alloc_range(): the out-of-line allocator (lib/idr.c:380;
+ *     ida_alloc_min() is only a header inline over it, which is why ida_alloc_min
+ *     has no kallsyms entry - do not try to resolve that one);
+ *   - ida_free(): resolved as a corroborating check only.  We never call it: the
+ *     paired free is done by the kernel itself in mnt_free_id()
+ *     (fs/namespace.c:136-139) when a marked mount is finally freed, which is
+ *     exactly what we want (and what keeps the umount path WARN-free).
+ * 6.18 replaced the ida with the `mnt_id_xa` xarray and that free with
+ * `__xa_erase`, so there the three names are mnt_id_xa / __xa_alloc / __xa_erase.
+ * None of them is exported to modules: each is looked up in kallsyms and, when
+ * that fails, taken from the loader's own externs below (the same names the
+ * build-time System.map gate checks), with the two sources cross-checked at init.
+ * Unlike ida_free(), the erase IS called from this file - by
+ * sus_mount_ida_release(): an id that was allocated and not used, or the id a
+ * mount used to own, has to go back to the allocator it came from.
+ * Every name of the allocator in use must be present or we refuse to mark
+ * anything (fail closed). */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 static struct xarray *sus_mount_mnt_id_xa;
 static int (*pfn_xa_alloc)(struct xarray *xa, u32 *id, void *entry,
                            struct xa_limit limit, gfp_t gfp);
 static void *(*pfn_xa_erase)(struct xarray *xa, unsigned long index);
-
-/* Where each address came from, for the init log: "kallsyms" = in-kernel name lookup,
- * "loader" = the undefined symbol below.  A field from nowhere keeps the feature refused. */
 static const char *sus_mount_xa_obj_src = "none";
 static const char *sus_mount_xa_alloc_src = "none";
 static const char *sus_mount_xa_erase_src = "none";
-
-/* 6.18 keeps its mount ids in an xarray that no header declares, so these three names are
- * written out by hand and carried as UNDEFINED ELF SYMBOLS: tools/susfs_insmod.c rewrites
- * every SHN_UNDEF entry to st_shndx = SHN_ABS / st_value = <address from /proc/kallsyms>
- * before init_module(2), so the kernel's SHN_UNDEF branch - export lookup, namespace import,
- * CRC and KMI checks - is never entered for them.  That is the only way to reach a file-static
- * object from a module, and why the loader (our own, or ksud insmod, which loads with kallsyms
- * access for the same reason) is required for the 6.18 mount-id path rather than a
- * convenience.  Declared only under this gate: an older kernel has no such names, and an
- * undefined symbol the loader cannot resolve fails the whole load (the CI step "Check the
- * getdents probe symbols in the DDK tree" asserts that every undefined symbol of the built .ko
- * is present in that tree's System.map/vmlinux).
- *
- * __xa_alloc()/__xa_erase() are the out-of-line entry points (header inlines over them in most
- * releases), called with xa_lock() held like mnt_alloc_id() because __xa_alloc() may drop and
- * retake the lock to allocate a node.  The entry passed is NULL -> __xa_alloc() turns that into
- * its own XA_ZERO_ENTRY, and nothing ever loads an entry back out of mnt_id_xa (file-static;
- * only the alloc and the erase touch it), so the id is what we take, not the slot's content. */
 extern struct xarray mnt_id_xa;
 extern int __xa_alloc(struct xarray *xa, u32 *id, void *entry,
                       struct xa_limit limit, gfp_t gfp);
@@ -241,9 +282,11 @@ static __nocfi bool sus_mount_is_su_domain(void)
     return sid == su_sid;
 }
 
-/* Allocate a genuine KSU-range id from the kernel's own allocator.  Process context:
- * GFP_KERNEL may sleep (__xa_alloc() drops and retakes the xarray lock to allocate a
- * node).  Returns the id, or a negative errno - never a bogus id. */
+/* Allocate a genuine id in the KSU range out of the kernel's own allocator -
+ * mnt_id_ida below 6.18, the mnt_id_xa that replaced it from 6.18 on (see the
+ * resolution note above).
+ * Process context (GFP_KERNEL, may sleep).  Returns the id, or a negative errno
+ * (-ENOMEM / -ENOSPC) - never a bogus id. */
 static __nocfi int sus_mount_ida_alloc(void)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -264,16 +307,17 @@ static __nocfi int sus_mount_ida_alloc(void)
 #endif
 }
 
-/* Hand an UNUSED id back to the allocator it came from.  Used ids are never freed here:
- * the kernel's own mnt_free_id() erases them by index when the mount dies, which is the
- * pairing both allocators expect.
+/* Hand an unused id back to the same ida it came from.  MUST go through a
+ * __nocfi function, like every other call this module makes through a resolved
+ * kernel symbol: an indirect call from a normally-instrumented function is
+ * type-checked by clang CFI, and an out-of-tree module's type hash for a kernel
+ * prototype does not match the kernel's own - measured, and expensive to learn:
  *
- * MUST be __nocfi like every other call through a resolved kernel symbol: an indirect
- * call from a normally-instrumented function is type-checked by clang CFI, and an
- * out-of-tree module's type hash for a kernel prototype does not match the kernel's -
- * measured the expensive way:
  *   Kernel panic - not syncing: CFI failure (target: ida_free+0x0/0x480)
- *   Call trace: sus_mount_mark_ksu_mounts+0x9b0 [susfs_guard_lkm] */
+ *   Call trace: sus_mount_mark_ksu_mounts+0x9b0 [susfs_guard_lkm]
+ *
+ * From 6.18 the same wrapper erases from mnt_id_xa (`__xa_erase`) instead; the
+ * reasoning does not change with the symbol. */
 static __nocfi void sus_mount_ida_release(int id)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -305,6 +349,18 @@ static unsigned long sus_mount_min_mnt_id(void)
  * set by sus_mount_register() further down). */
 static bool mount_registered;
 
+/* Serialises the enable/disable control surface.  The supercall handler runs from the caller's
+ * task_work, i.e. in process context, so two tasks (or a task and a `/proc/susfs_hide_mounts`
+ * write) can enter sus_mount_register()/sus_mount_unregister() at the same time.  Both do
+ * check-then-act on `mount_registered` and then call register_kprobe()/register_kretprobe(),
+ * which sleep - and registering the same probe object twice is not harmless: an
+ * address-registered kretprobe goes through warn_kprobe_rereg() (a WARN_ON_ONCE with a stack
+ * trace naming this module, exactly the trace the file's header says must not appear), while a
+ * name-registered one fails and the caller reports -EINVAL to userspace even though the other
+ * task armed it.  sus_path.c and susfs_open_redirect.c already serialise their arm paths this
+ * way. */
+static DEFINE_MUTEX(sus_mount_ctl_lock);
+
 /* ---- the same id in the two other places upstream rewrites ----
  *
  * Not enough to skip the mount line: /proc/<pid>/fdinfo/N prints "mnt_id:\t<i>" and statx(2)
@@ -322,119 +378,16 @@ static bool mount_registered;
  * therefore carries the s_dev it was learned on and is dropped when (a) its superblock is torn
  * down (kprobe on generic_shutdown_super(), the earliest point where nothing can have taken the
  * id yet), (b) a mount that is NOT ours is seen carrying that id - proof of a recycle, so the
- * hide hook drops the entry right there (sus_mount_idmap_drop()), which is what keeps the table
- * fixed-size by reusing freed slots - or (c) it is refreshed by seeing one of OUR mounts again.
+ * hide hook drops the entry right there (sus_mount_idmap_drop(), which compacts the table) - or
+ * (c) it is refreshed by seeing one of OUR mounts again.
  * Left over is an id recycled while nobody reads a mount table at all: no reader then holds a
  * mount list to compare the rewritten number against.  A shown_id needs no expiry of its own:
  * an ancestor of its mount cannot be unmounted while the child is alive. */
-#define SUS_MOUNT_IDMAP_MAX 64
-
-/* sus_id == 0 marks a free slot; mnt ids are never 0. */
-struct sus_mount_idmap_entry {
-    int sus_id;
-    int shown_id;
-    dev_t s_dev;	/* the superblock the mount lived on (see the drop note) */
-};
-
-static struct sus_mount_idmap_entry mount_idmap[SUS_MOUNT_IDMAP_MAX];
-static int n_idmap;
-static DEFINE_SPINLOCK(idmap_lock);
-static atomic_t n_idmap_recycled = ATOMIC_INIT(0);	/* stale entries dropped */
-static atomic_t n_idmap_dropped_dev = ATOMIC_INIT(0);	/* dropped at sb teardown */
-
+/* 1024 slots: the scan marks at most 720; overflow is counted and warned once. */
 static atomic_t n_fdinfo_hits = ATOMIC_INIT(0);
 static atomic_t n_fdinfo_rewrites = ATOMIC_INIT(0);
 static atomic_t n_statx_hits = ATOMIC_INIT(0);
 static atomic_t n_statx_rewrites = ATOMIC_INIT(0);
-
-static void sus_mount_idmap_add(int sus_id, int shown_id, dev_t s_dev)
-{
-    unsigned long flags;
-    int i, slot = -1;
-
-    if (sus_id <= 0 || shown_id <= 0)
-        return;
-    spin_lock_irqsave(&idmap_lock, flags);
-    /* Seen again on every enable and by both paths in, so an existing entry must not be
-     * appended twice: the table is fixed size. */
-    for (i = 0; i < n_idmap; i++) {
-        if (mount_idmap[i].sus_id == sus_id) {
-            mount_idmap[i].shown_id = shown_id;
-            mount_idmap[i].s_dev = s_dev;
-            goto out;
-        }
-        if (!mount_idmap[i].sus_id && slot < 0)
-            slot = i;
-    }
-    if (slot < 0) {
-        if (n_idmap >= SUS_MOUNT_IDMAP_MAX)
-            goto out;
-        slot = n_idmap++;
-    }
-    mount_idmap[slot].sus_id = sus_id;
-    mount_idmap[slot].shown_id = shown_id;
-    mount_idmap[slot].s_dev = s_dev;
-out:
-    spin_unlock_irqrestore(&idmap_lock, flags);
-}
-
-/* Every entry whose mount lived on @s_dev is worthless now: that superblock is
- * being shut down (see the note on sus_mount_ident_drop_dev()). */
-static void sus_mount_idmap_drop_dev(dev_t s_dev)
-{
-    unsigned long flags;
-    int i;
-
-    spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; i++) {
-        if (mount_idmap[i].sus_id && mount_idmap[i].s_dev == s_dev) {
-            mount_idmap[i].sus_id = 0;
-            mount_idmap[i].shown_id = 0;
-            atomic_inc(&n_idmap_dropped_dev);
-        }
-    }
-    spin_unlock_irqrestore(&idmap_lock, flags);
-}
-
-/* The id in @sus_id now belongs to a mount that is NOT ours, so what was learned for it
- * described a mount that no longer exists - a recycled id, observable in the hide hooks. */
-static void sus_mount_idmap_drop(int sus_id)
-{
-    unsigned long flags;
-    int i;
-
-    if (sus_id <= 0)
-        return;
-    spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; i++) {
-        if (mount_idmap[i].sus_id == sus_id) {
-            mount_idmap[i].sus_id = 0;
-            mount_idmap[i].shown_id = 0;
-            atomic_inc(&n_idmap_recycled);
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&idmap_lock, flags);
-}
-
-/* 0 means "not one of ours" - mnt_id 0 is never handed out. */
-static int sus_mount_shown_for(int sus_id)
-{
-    unsigned long flags;
-    int i, shown = 0;
-
-    if (sus_id <= 0)
-        return 0;
-    spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; i++) {
-        if (mount_idmap[i].sus_id == sus_id) {
-            shown = mount_idmap[i].shown_id;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&idmap_lock, flags);
-    return shown;
-}
 
 /* Upstream's susfs_get_non_sus_mnt_id_from_mnt(): climb past every marked mount
  * and report the id of the first one that is not ours.  Must be called AFTER
@@ -473,29 +426,11 @@ static int sus_mount_shown_id(struct mount *mnt)
  * root inode 1 behind and the very next tmpfs got both, i.e. a stale record hid an unrelated
  * filesystem - hence the kprobe on generic_shutdown_super() that drops every record whose
  * s_dev is going away. */
-#define SUS_MOUNT_DEVNAME_MAX 64
-#define SUS_MOUNT_IDENT_MAX 32
 /* Defined with the scan helpers further down; the identity test needs it here. */
 static bool sus_mount_path_is_ours(const char *s);
 
-struct sus_mount_ident {
-    dev_t s_dev;
-    unsigned long root_ino;	/* 0 = free slot */
-    bool devname_is_path;
-    /* strscpy() truncates a longer devname; without this flag the record could never match
-     * its own live mount again (a truncated copy is always unequal), silently disabling
-     * this fallback. */
-    bool devname_truncated;
-    char devname[SUS_MOUNT_DEVNAME_MAX];
-};
-
-static struct sus_mount_ident mount_ident[SUS_MOUNT_IDENT_MAX];
-static int n_ident;
-static DEFINE_SPINLOCK(ident_lock);
 static atomic_t n_ident_hits = ATOMIC_INIT(0);		/* hidden by identity, not by id */
 static atomic_t n_ident_learned = ATOMIC_INIT(0);	/* ids learned while hiding */
-static atomic_t n_ident_full = ATOMIC_INIT(0);		/* records that found no slot */
-static atomic_t n_ident_dropped_dev = ATOMIC_INIT(0);	/* records dropped at sb teardown */
 static atomic_t n_sb_down = ATOMIC_INIT(0);		/* superblocks seen shut down */
 
 static int mount_dbg;
@@ -503,112 +438,6 @@ module_param_named(mount_dbg, mount_dbg, int, 0644);
 /* Diagnostic: name the fields the identity test compares, for the first few mounts the
  * hook sees, so "why did identity not match" is answerable from dmesg instead of guessed. */
 static atomic_t n_dbg_logged = ATOMIC_INIT(0);
-
-/* Process context.  Takes no reference on anything (see the note above): the
- * record is three numbers and a string, so a record whose mount is long gone costs
- * nothing and cannot keep a filesystem alive. */
-static void sus_mount_ident_add(struct mount *r)
-{
-    const char *devname = r->mnt_devname;
-    struct dentry *root = r->mnt.mnt_root;
-    unsigned long ino;
-    unsigned long flags;
-    int i, slot = -1;
-
-    if (!root || !root->d_inode)
-        return;
-    ino = root->d_inode->i_ino;
-    if (!ino)
-        return;
-
-    spin_lock_irqsave(&ident_lock, flags);
-    /* Re-check under the lock so two scans cannot both append; a re-enable finds them here. */
-    for (i = 0; i < n_ident; i++) {
-        if (mount_ident[i].s_dev == r->mnt.mnt_sb->s_dev &&
-            mount_ident[i].root_ino == ino)
-            goto out;
-        if (!mount_ident[i].root_ino && slot < 0)
-            slot = i;
-    }
-    if (slot < 0) {
-        if (n_ident >= SUS_MOUNT_IDENT_MAX) {
-            /* Silent truncation is a "registered but not effective" failure; say it once. */
-            if (atomic_inc_return(&n_ident_full) == 1)
-                pr_warn("sus_mount: identity table full (%d), %s is NOT recognised in other namespaces\n",
-                        SUS_MOUNT_IDENT_MAX,
-                        devname ? devname : "(no devname)");
-            goto out;
-        }
-        slot = n_ident;
-        smp_store_release(&n_ident, n_ident + 1);
-    }
-    {
-        struct sus_mount_ident *e = &mount_ident[slot];
-
-        e->s_dev = r->mnt.mnt_sb->s_dev;
-        e->devname_is_path = devname && devname[0] == '/';
-        if (e->devname_is_path) {
-            e->devname_truncated = strlen(devname) >= sizeof(e->devname);
-            strscpy(e->devname, devname, sizeof(e->devname));
-        } else {
-            e->devname[0] = '\0';
-        }
-        if (mount_dbg)
-            SUSFS_LOGI("sus_mount: ident[%d] s_dev=%u root_ino=%lu devname=%s\n",
-                    slot, (unsigned int)e->s_dev, ino,
-                    e->devname_is_path ? e->devname : "(not path-shaped)");
-        /* Set LAST: root_ino != 0 is what makes the record live for the readers. */
-        smp_store_release(&e->root_ino, ino);
-    }
-out:
-    spin_unlock_irqrestore(&ident_lock, flags);
-}
-
-/* Interrupt-context safe (kprobe pre_handler): read-only, no sleeping. */
-static bool sus_mount_ident_match(struct mount *r)
-{
-    int n = smp_load_acquire(&n_ident);
-    const char *devname = r->mnt_devname;
-    struct dentry *root = r->mnt.mnt_root;
-    unsigned long ino = (root && root->d_inode) ? root->d_inode->i_ino : 0;
-    int i;
-
-    for (i = 0; i < n; i++) {
-        const struct sus_mount_ident *e = &mount_ident[i];
-        unsigned long e_ino = smp_load_acquire(&e->root_ino);
-
-        if (e_ino && e_ino == ino && e->s_dev == r->mnt.mnt_sb->s_dev)
-            return true;
-        if (e->devname_is_path && devname &&
-            (e->devname_truncated
-                 ? !strncmp(e->devname, devname, sizeof(e->devname) - 1)
-                 : !strcmp(e->devname, devname)))
-            return true;
-    }
-    return false;
-}
-
-/**
- * sus_mount_ident_drop_dev() - forget every record that lived on @s_dev
- *
- * From a kprobe on generic_shutdown_super(): without it a record outlives its filesystem,
- * and the numbers it is keyed by are recyclable (measured above), so a stale record hides
- * an unrelated filesystem.  Process context, takes only our own spinlock, never sleeps.
- */
-static void sus_mount_ident_drop_dev(dev_t s_dev)
-{
-    unsigned long flags;
-    int i;
-
-    spin_lock_irqsave(&ident_lock, flags);
-    for (i = 0; i < n_ident; i++) {
-        if (smp_load_acquire(&mount_ident[i].root_ino) && mount_ident[i].s_dev == s_dev) {
-            smp_store_release(&mount_ident[i].root_ino, 0);
-            atomic_inc(&n_ident_dropped_dev);
-        }
-    }
-    spin_unlock_irqrestore(&ident_lock, flags);
-}
 
 /* generic_shutdown_super(struct super_block *sb) - fs/super.c, EXPORT_SYMBOL, so
  * it is a real function in kallsyms and not an inlined call site.  Runs before the
@@ -633,33 +462,6 @@ static struct kprobe kp_sb_down = {
 };
 static bool kp_sb_down_ok;
 
-/* Is this mount one of KernelSU's?  Two tests, cheapest first:
- *   - the id range, which is upstream's rule and what the marking scan produces;
- *   - the identity recorded by that scan, which is what catches the same mount in
- *     a namespace the scan could not reach (see the note above). */
-static bool sus_mount_is_ours(struct mount *r)
-{
-    if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN)
-        return true;
-    if (sus_mount_path_is_ours(r->mnt_devname))
-        return true;
-    return sus_mount_ident_match(r);
-}
-
-/* The id the caller is allowed to see for a mount we hide: the first ancestor
- * that is not ours.  Starts at the PARENT when the mount itself is not in the id
- * range, because an identity-recognised mount keeps a normal id and would
- * otherwise report its own (hidden) number. */
-static int sus_mount_shown_id_from(struct mount *mnt)
-{
-    if (mnt && (unsigned int)mnt->mnt_id < SUS_MOUNT_KSU_ID_MIN)
-        mnt = mnt->mnt_parent;
-    while (mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
-           sus_mount_is_ours(mnt))
-        mnt = mnt->mnt_parent;
-    return mnt ? (int)mnt->mnt_id : 0;
-}
-
 /* Remember the id -> shown-id pair for a mount we are about to hide, so the
  * fdinfo/statx faces rewrite the very same id the app would otherwise see.  The
  * hide hooks are the only place that has a mount pointer in an app's namespace,
@@ -669,9 +471,9 @@ static void sus_mount_note_id(struct mount *r)
 {
     int shown;
 
-    if (sus_mount_shown_for((int)r->mnt_id))
+    if (sus_mount_idmap_shown_for((int)r->mnt_id))
         return;
-    shown = sus_mount_shown_id_from(r);
+    shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
     if (shown > 0 && shown != (int)r->mnt_id) {
         sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
         atomic_inc(&n_ident_learned);
@@ -680,28 +482,30 @@ static void sus_mount_note_id(struct mount *r)
 
 /* ---- namespaces created AFTER the enable ----
  *
- * Marking does NOT travel: clone_mnt() copies every mount through alloc_vfsmnt() ->
- * mnt_alloc_id() (fs/namespace.c:1282/309/238 on 6.12), so a namespace copied by
- * fork/unshare gets BRAND NEW ids - measured: the copy of a marked mount has no 2e9 id.
- * Hiding still works (identity is namespace independent), but the fdinfo/statx face needs
- * an id, and the table only learns one when somebody READS a mount table: a process that
- * opens a file in the new namespace and reads /proc/self/fdinfo/N first gets an id its own
- * mountinfo does not list (measured: mnt_id=29127, listed_in_my_mountinfo=0) until the
- * first mount-table read makes it consistent (29117, listed=1).  Upstream assigns the big
- * id at mount creation, so its copy is marked from the start.
+ * Marking is a property of one mount object in one namespace and it does NOT
+ * travel: fs/namespace.c:1054 clone_mnt() builds the copy with alloc_vfsmnt()
+ * (:196), which calls mnt_alloc_id() (:126) - every mount in a namespace copied by
+ * fork/unshare gets a BRAND NEW id, as measured on this device (the copy of the
+ * marked mount has no 2e9 id at all).  So after an app unshares, or after zygote
+ * restarts, nothing in that namespace carries a marked id.
  *
- * On < 6.12 that tree is walked right here (see sus_mount_learn_ns below).  On >= 6.12 it
- * is NOT walked here, because the mount collection is an rb-tree that may only be walked
- * under namespace_sem - a sleeping rwsem this probe cannot take with preemption disabled -
- * and "the namespace is fresh, so nothing else can touch it" is not a proof about that
- * tree: copy_mnt_ns() passes neither CL_PRIVATE nor CL_SLAVE, so the copy of a SHARED
- * mount stays a propagation peer, and another task can insert into the very tree we would
- * be walking (under namespace_sem alone).  The >= 6.12 probe therefore only RECORDS the
- * namespace; a work item walks it later in process context under namespace_sem for read,
- * exactly like the marking scan, with the same refuse-and-log when that lock cannot be
- * resolved.  This trap once panicked the device when it walked a live namespace, and the
- * flags check below (no CLONE_NEWNS -> the CURRENT namespace, the plain fork path) is what
- * keeps the deferred path from being handed one. */
+ * WHEN and WHERE that walk happens follows the tree the kernel keeps, because that is
+ * what changed in 6.12 (this trap once panicked the device):
+ *   - below 6.12 it is done in the return probe itself, on the namespace copy_mnt_ns()
+ *     has just built for THIS task and no nsproxy carries yet (switch_task_namespaces()
+ *     runs later), so no other task can mount into or umount from it, namespace_sem was
+ *     released inside copy_mnt_ns() (fs/namespace.c:3986) and ns_lock is the whole lock
+ *     (sus_mount_learn_ns());
+ *   - from 6.12 the mounts hang off an rb-tree under namespace_sem, and taking that lock
+ *     may sleep while a kretprobe handler must not - so the probe only records the
+ *     namespace and a workqueue walks it in process context with namespace_sem held for
+ *     read (sus_mount_defer_learn_ns()/sus_mount_learn_ns_walk()).  A namespace
+ *     reference is taken for the deferral, and the walk is refused with -ENOSYS when
+ *     namespace_sem could not be resolved at load time rather than iterating a tree the
+ *     kernel can rebalance under us.
+ * Either way the flags are checked first - without CLONE_NEWNS copy_mnt_ns() returns the
+ * CURRENT namespace, the plain fork path, and walking a live namespace there is exactly
+ * that bug - and nothing is allocated: the id table is fixed size. */
 static atomic_t n_clone_walks = ATOMIC_INIT(0);
 static atomic_t n_clone_learned = ATOMIC_INIT(0);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -710,116 +514,40 @@ static atomic_t n_clone_dropped = ATOMIC_INIT(0);
 static atomic_t n_clone_refused_logged = ATOMIC_INIT(0);
 #endif
 
-/* ---- how one iterates the mounts of a namespace, per kernel version ----
- *
- * < 6.12: a plain `struct list_head list` of every mount (mnt_list) under ns_lock, with a
- * fake "cursor" mount (MNT_CURSOR) anchored in it that has to be skipped.  >= 6.12: the
- * list, ns_lock and MNT_CURSOR are GONE - mounts live in `struct rb_root mounts` keyed on
- * mnt_id_unique, the kernel's own iterator takes namespace_sem for read and walks
- * rb_next(&mnt->mnt_node) (fs/namespace.c m_start()/m_next()/m_stop(); fs/mount.h:
- * "Protected by namespace_sem"), and the cursor test becomes mnt_ns_attached().
- * namespace_sem is `static DECLARE_RWSEM(namespace_sem)` in fs/namespace.c, so it is
- * resolved BY NAME at load time (KALLSYMS_ALL, set in both GKI defconfigs); if it cannot be
- * resolved the walk REFUSES to run - an unlocked rb-tree walk of a namespace another task
- * is mounting into is a torn tree, and reading it lockless panics the device.  Refusing
- * costs the marking (and says so), never memory.
- *
- * The lock may SLEEP (down_read), so it is process context only - which is why the
- * kretprobe path (sus_mount_learn_ns) walks without it and relies on the namespace being
- * private instead. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 static struct rw_semaphore *sus_mount_namespace_sem;
-
-static bool sus_mount_ns_walk_begin(void)
-{
-    if (!sus_mount_namespace_sem)
-        return false;
-    down_read(sus_mount_namespace_sem);
-    return true;
-}
-
-static void sus_mount_ns_walk_end(void)
-{
-    up_read(sus_mount_namespace_sem);
-}
-
-#define SUS_MOUNT_ITER_TYPE		struct rb_node *
-#define SUS_MOUNT_ITER_FOR(ns, it)	for ((it) = rb_first(&(ns)->mounts); (it); (it) = rb_next(it))
-#define SUS_MOUNT_ITER_MOUNT(it)	rb_entry((it), struct mount, mnt_node)
-#define SUS_MOUNT_MNT_NOT_IN_NS(r, ns)	((r)->mnt_ns != (ns) || !mnt_ns_attached(r))
-#else
-static bool sus_mount_ns_walk_begin(void)
-{
-    return true;	/* the caller takes ns_lock instead */
-}
-
-static void sus_mount_ns_walk_end(void)
-{
-}
-
-#define SUS_MOUNT_ITER_TYPE		struct list_head *
-#define SUS_MOUNT_ITER_FOR(ns, it)	for ((it) = (ns)->list.next; (it) != &(ns)->list; (it) = (it)->next)
-#define SUS_MOUNT_ITER_MOUNT(it)	list_entry((it), struct mount, mnt_list)
-# if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
-/* 5.7 .. 6.11: ns->list is protected by the per-namespace spinlock and carries a fake
- * "cursor" mount that has to be skipped. */
-#define SUS_MOUNT_MNT_NOT_IN_NS(r, ns)	((r)->mnt_ns != (ns) || ((r)->mnt.mnt_flags & MNT_CURSOR))
-#define SUS_MOUNT_NS_LOCK(ns)		spin_lock(&(ns)->ns_lock)
-#define SUS_MOUNT_NS_UNLOCK(ns)		spin_unlock(&(ns)->ns_lock)
-# else
-/* pre-5.7 (4.19): there is no ns_lock and no cursor mount.  ns->list is walked relying
- * on the namespace being private (the kretprobe path) - see the note above. */
-#define SUS_MOUNT_MNT_NOT_IN_NS(r, ns)	((r)->mnt_ns != (ns))
-#define SUS_MOUNT_NS_LOCK(ns)		do { } while (0)
-#define SUS_MOUNT_NS_UNLOCK(ns)		do { } while (0)
-# endif
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-/* Immediate walk: only for < 6.12, where ns_lock is a spinlock this probe may take.
- * Unchanged on purpose - the < 6.12 build is shipped and verified, so this body must
- * generate the same code it always did. */
+
 static void sus_mount_learn_ns(struct mnt_namespace *ns)
 {
-    SUS_MOUNT_ITER_TYPE pos;
+    struct sus_mount_ns_iter *iter;
     struct mount *r;
     int learned = 0;
 
-    SUS_MOUNT_NS_LOCK(ns);
-    SUS_MOUNT_ITER_FOR(ns, pos) {
+    iter = sus_mount_ns_iter_begin(ns);
+    if (!iter)
+        return;
+    while ((r = sus_mount_ns_iter_next(iter))) {
         int shown;
 
-        r = SUS_MOUNT_ITER_MOUNT(pos);
-        if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns))
+        if (!sus_mount_is_ours(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours))
             continue;
-        if (!sus_mount_is_ours(r))
+        if (sus_mount_idmap_shown_for((int)r->mnt_id))
             continue;
-        if (sus_mount_shown_for((int)r->mnt_id))
-            continue;
-        shown = sus_mount_shown_id_from(r);
+        shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
         if (shown > 0 && shown != (int)r->mnt_id) {
             sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
             learned++;
         }
     }
-    SUS_MOUNT_NS_UNLOCK(ns);
+    sus_mount_ns_iter_end(iter);
     atomic_inc(&n_clone_walks);
     if (learned)
         atomic_add(learned, &n_clone_learned);
 }
 #else
-/* ---- >= 6.12: record the namespace in the probe, walk it in the worker ----
- *
- * The recorded pointer is kept alive with the kernel's own get_mnt_ns() (fs/mount.h, an
- * inline - no symbol needed) and released with put_mnt_ns() (a global in fs/namespace.c,
- * resolved by name at init).  Both halves are load-bearing: the task that cloned the
- * namespace can exit and drop the last reference before the worker runs, and put_mnt_ns()
- * must be called with no read lock held because on 6.18 it takes namespace_sem for write
- * itself.  If put_mnt_ns cannot be resolved nothing is queued at all - a reference we
- * could not drop would be a leak and a walk without one a use-after-free.
- *
- * The ring is fixed size and drops on overflow (counted): the probe may not allocate, and
- * a dropped namespace only means its ids are learned by a later scan instead. */
 #define SUS_MOUNT_LEARN_RING 16
 static struct mnt_namespace *sus_mount_learn_ring[SUS_MOUNT_LEARN_RING];
 static unsigned int sus_mount_learn_head, sus_mount_learn_tail;
@@ -828,11 +556,6 @@ static void (*pfn_put_mnt_ns)(struct mnt_namespace *ns);
 static void sus_mount_learn_work(struct work_struct *w);
 static DECLARE_WORK(sus_mount_learn_wq, sus_mount_learn_work);
 
-/* Every call through a resolved kernel symbol sits inside a __nocfi function (kCFI checks
- * the type hash at an indirect call site, and an out-of-tree module's hash for a kernel
- * prototype does not match), and that function is itself called DIRECTLY so it needs no
- * hash of its own - the work item below is called indirectly by the workqueue and so must
- * keep its hash, which is why the put goes through here instead. */
 static __nocfi void sus_mount_put_mnt_ns(struct mnt_namespace *ns)
 {
     pfn_put_mnt_ns(ns);
@@ -856,40 +579,33 @@ static struct mnt_namespace *sus_mount_learn_pop(void)
     return ns;
 }
 
-/* The walk, in process context: namespace_sem for read, and the same protocol the marking
- * scan uses (rcu_read_lock + the iteration bound), because a namespace that was private
- * when it was recorded is a live one by the time this runs. */
 static int sus_mount_learn_ns_walk(struct mnt_namespace *ns)
 {
-    SUS_MOUNT_ITER_TYPE pos;
+    struct sus_mount_ns_iter *iter;
+    struct mount *r;
     unsigned int seen = 0;
     int learned = 0;
 
-    if (!sus_mount_ns_walk_begin())
+    iter = sus_mount_ns_iter_begin(ns);
+    if (!iter)
         return -ENOSYS;
 
-    rcu_read_lock();
-    SUS_MOUNT_ITER_FOR(ns, pos) {
-        struct mount *r;
+    while ((r = sus_mount_ns_iter_next(iter))) {
         int shown;
 
         if (seen++ >= SUS_MOUNT_MAX_SCAN)
             break;
-        r = SUS_MOUNT_ITER_MOUNT(pos);
-        if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns))
+        if (!sus_mount_is_ours(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours))
             continue;
-        if (!sus_mount_is_ours(r))
+        if (sus_mount_idmap_shown_for((int)r->mnt_id))
             continue;
-        if (sus_mount_shown_for((int)r->mnt_id))
-            continue;
-        shown = sus_mount_shown_id_from(r);
+        shown = sus_mount_shown_id_from(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
         if (shown > 0 && shown != (int)r->mnt_id) {
             sus_mount_idmap_add((int)r->mnt_id, shown, r->mnt.mnt_sb->s_dev);
             learned++;
         }
     }
-    rcu_read_unlock();
-    sus_mount_ns_walk_end();
+    sus_mount_ns_iter_end(iter);
     return learned;
 }
 
@@ -938,9 +654,6 @@ static void sus_mount_defer_learn_ns(struct mnt_namespace *ns)
     schedule_work(&sus_mount_learn_wq);
 }
 
-/* Unload path: the probe is unregistered first (so nothing new is queued), then the worker
- * is waited out, then whatever is still recorded is released - the worker cannot see an
- * entry queued after its last pop. */
 static void sus_mount_learn_stop(void)
 {
     struct mnt_namespace *ns;
@@ -1030,27 +743,35 @@ static int sus_mount_newmnt_entry(struct kretprobe_instance *ri, struct pt_regs 
  * and the mountpoints this rule accepts are short (/data/adb/modules/<name>/mnt). */
 static bool sus_mount_should_record(struct mount *r, char *buf, int buflen, char **why)
 {
+    struct sus_mount_view view;
     struct path p;
     char *dp;
+    bool devname_ours, path_ours = false;
 
-    if (sus_mount_path_is_ours(r->mnt_devname)) {
+    sus_mount_view_from_mount(&view, r, SUS_MOUNT_CTX_RECORD);
+    devname_ours = sus_mount_path_is_ours(r->mnt_devname);
+    if (devname_ours) {
         *why = "devname";
-        return true;
+    } else {
+        if (!pfn_d_path)
+            return false;
+        p.mnt = &r->mnt;
+        p.dentry = r->mnt.mnt_root;
+        dp = sus_mount_d_path(&p, buf, buflen);
+        if (IS_ERR_OR_NULL(dp)) {
+            atomic_inc(&n_newmnt_pathfail);
+            return false;
+        }
+        sus_mount_view_set_path(&view, dp, strlen(dp));
+        path_ours = sus_mount_path_is_ours(dp);
+        if (path_ours)
+            *why = dp;
     }
-    if (!pfn_d_path)
+    sus_mount_view_set_prefix(&view, devname_ours || path_ours);
+    if (sus_mount_record_decide(&view, devname_ours, path_ours) !=
+        SUS_MOUNT_RECORD_TAKE)
         return false;
-    p.mnt = &r->mnt;
-    p.dentry = r->mnt.mnt_root;
-    dp = sus_mount_d_path(&p, buf, buflen);
-    if (IS_ERR_OR_NULL(dp)) {
-        atomic_inc(&n_newmnt_pathfail);
-        return false;
-    }
-    if (sus_mount_path_is_ours(dp)) {
-        *why = dp;
-        return true;
-    }
-    return false;
+    return true;
 }
 
 static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1070,7 +791,7 @@ static int sus_mount_newmnt_ret(struct kretprobe_instance *ri, struct pt_regs *r
     if (!sus_mount_should_record(r, buf, sizeof(buf), &why))
         return 0;
 
-    sus_mount_ident_add(r);
+    sus_mount_ident_add(r, mount_dbg);
     sus_mount_note_id(r);
     atomic_inc(&n_newmnt_recorded);
     SUSFS_LOGI("sus_mount: learned mount at %s (mnt_id %d, devname %s)\n",
@@ -1158,7 +879,7 @@ static bool sus_mount_fdinfo_replace_mntid(struct seq_file *m)
     if (!len)
         return false;
 
-    shown = sus_mount_shown_for((int)old);
+    shown = sus_mount_idmap_shown_for((int)old);
     if (shown <= 0)
         return false;
 
@@ -1196,6 +917,16 @@ static int sus_mount_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *r
         return 0;
     if (!m->buf || !m->count)
         return 0;
+    /* Only fdinfo's own file is rewritten, and above 5.15 this probe sits on ALL FOUR
+     * functions named seq_show (see the note at kr_fdinfo[]): the file being read is
+     * m->file, and /proc/<pid>/fdinfo/<fd> (and .../task/<tid>/fdinfo/<fd>) has a dentry
+     * whose parent is named "fdinfo".  The mnt_id label test below already makes the scan a
+     * no-op for another file, so this only keeps it off other files' buffers. */
+    if (!m->file || !m->file->f_path.dentry || !m->file->f_path.dentry->d_parent ||
+        strcmp(m->file->f_path.dentry->d_parent->d_name.name, "fdinfo") != 0) {
+        atomic_inc(&n_fdinfo_nolabel);
+        return 0;
+    }
     /* The su/ksu domain keeps seeing its own mounts' real ids, exactly like the
      * mount-line skip above. */
     if (sus_mount_is_su_domain())
@@ -1210,14 +941,78 @@ static int sus_mount_fdinfo_ret(struct kretprobe_instance *ri, struct pt_regs *r
     return 0;
 }
 
-static struct kretprobe kr_fdinfo = {
-    .kp.symbol_name = "seq_show",		/* fs/proc/fd.c, unique in kallsyms */
-    .entry_handler = sus_mount_fdinfo_entry,
-    .handler = sus_mount_fdinfo_ret,
-    .data_size = sizeof(struct sus_mount_kretprobe_state),
-    .maxactive = 16,
-};
+/* fs/proc/fd.c's fdinfo callback is registered through single_open(file, seq_show, inode), so
+ * no table holds its address - and the name is NOT unique above 5.15: the DDK trees have four
+ * symbols called exactly `seq_show` on android14-6.1 and android15-6.6, and one on 5.10/5.15.
+ * register_kprobe(.symbol_name=...) attaches to whichever kallsyms lists first, which is how the
+ * fdinfo rewrite silently stopped working on those kernels (mountinfo showed the disguised id
+ * while /proc/<pid>/fdinfo/N printed the real one - a one-file oracle).  So: enumerate every
+ * match and hook all of them; the return handler decides by the file it sees, which makes an
+ * unrelated seq_show cost one comparison and change nothing. */
+#define SUS_MOUNT_FDINFO_MAX 8
+
+static struct kretprobe kr_fdinfo[SUS_MOUNT_FDINFO_MAX];
+static int n_fdinfo_probes;
 static bool kr_fdinfo_ok;
+
+#define SM_FDINFO_HOOK(idx) \
+    static const struct susfs_hook_probe sm_fdinfo_probe_##idx = { .kr = &kr_fdinfo[idx] }; \
+    static struct susfs_hook sm_fdinfo_hook_##idx = { \
+        .owner = "sus_mount", .name = "seq_show/fdinfo", \
+        .target = SUSFS_HOOK_TARGET_SEQ_SHOW, \
+        .probes = &sm_fdinfo_probe_##idx, .nprobes = 1, \
+    }
+
+SM_FDINFO_HOOK(0); SM_FDINFO_HOOK(1); SM_FDINFO_HOOK(2); SM_FDINFO_HOOK(3);
+SM_FDINFO_HOOK(4); SM_FDINFO_HOOK(5); SM_FDINFO_HOOK(6); SM_FDINFO_HOOK(7);
+
+static struct susfs_hook *const sm_fdinfo_hooks[SUS_MOUNT_FDINFO_MAX] = {
+    &sm_fdinfo_hook_0, &sm_fdinfo_hook_1, &sm_fdinfo_hook_2, &sm_fdinfo_hook_3,
+    &sm_fdinfo_hook_4, &sm_fdinfo_hook_5, &sm_fdinfo_hook_6, &sm_fdinfo_hook_7,
+};
+
+static int sus_mount_fdinfo_arm(void)
+{
+    unsigned long addrs[SUS_MOUNT_FDINFO_MAX];
+    int i, n;
+
+    n = ksu_find_symbol_all("seq_show", addrs, SUS_MOUNT_FDINFO_MAX);
+    if (n <= 0) {
+        pr_warn("sus_mount: seq_show not resolved - fdinfo keeps printing the real mnt_id\n");
+        return -ENOENT;
+    }
+    for (i = 0; i < n; i++) {
+        struct kretprobe *kr = &kr_fdinfo[i];
+        int rc;
+
+        kr->kp.addr = (void *)addrs[i];
+        kr->entry_handler = sus_mount_fdinfo_entry;
+        kr->handler = sus_mount_fdinfo_ret;
+        kr->data_size = sizeof(struct sus_mount_kretprobe_state);
+        kr->maxactive = 16;
+        rc = susfs_hook_register(sm_fdinfo_hooks[i]);
+        if (rc < 0) {
+            pr_warn("sus_mount: hook_register(seq_show @%px) failed %d\n", (void *)addrs[i], rc);
+            continue;
+        }
+        n_fdinfo_probes++;
+    }
+    if (!n_fdinfo_probes)
+        return -EINVAL;
+    SUSFS_LOGI("sus_mount: fdinfo hooked on %d/%d seq_show symbol(s)\n", n_fdinfo_probes, n);
+    kr_fdinfo_ok = true;
+    return 0;
+}
+
+static void sus_mount_fdinfo_disarm(void)
+{
+    int i;
+
+    for (i = 0; i < SUS_MOUNT_FDINFO_MAX; i++)
+        susfs_hook_unregister(sm_fdinfo_hooks[i]);
+    n_fdinfo_probes = 0;
+    kr_fdinfo_ok = false;
+}
 
 /* ---- statx(2): stx_mnt_id ----
  *
@@ -1288,31 +1083,25 @@ static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *re
     if (sus_mount_is_su_domain())
         return 0;
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
-    /* struct statx has no stx_mnt_id before 5.8; there is nothing to rewrite. */
-    (void)id; (void)shown; (void)new_id;
-    return 0;
-#else
     atomic_inc(&n_statx_hits);
-    if (copy_from_user(&id, (void __user *)(ubuf + offsetof(struct statx, stx_mnt_id)),
+    if (copy_from_user(&id, (void __user *)(ubuf + offsetof(struct statx, __spare2)),
                        sizeof(id))) {
         atomic_inc(&n_statx_copyfail);
         return 0;
     }
-    new_id = sus_mount_shown_for((int)id);
+    new_id = sus_mount_idmap_shown_for((int)id);
     if (new_id <= 0) {
         atomic_inc(&n_statx_nomap);
         return 0;
     }
     shown = (u64)new_id;
-    if (copy_to_user((void __user *)(ubuf + offsetof(struct statx, stx_mnt_id)),
+    if (copy_to_user((void __user *)(ubuf + offsetof(struct statx, __spare2)),
                      &shown, sizeof(shown))) {
         atomic_inc(&n_statx_copyfail);
         return 0;
     }
     atomic_inc(&n_statx_rewrites);
     return 0;
-#endif
 }
 
 static struct kretprobe kr_statx = {
@@ -1333,35 +1122,6 @@ static struct kretprobe kr_statx_do = {
 };
 static bool kr_statx_do_ok;
 
-/* Live entries, not slots: after an invalidation the slot is free but the slot
- * count stays where it was, and a diagnostic that reads "idmap=6" while only two
- * entries are usable is the kind of number this project keeps catching. */
-static int sus_mount_idmap_live(void)
-{
-    unsigned long flags;
-    int i, live = 0;
-
-    spin_lock_irqsave(&idmap_lock, flags);
-    for (i = 0; i < n_idmap; i++)
-        if (mount_idmap[i].sus_id)
-            live++;
-    spin_unlock_irqrestore(&idmap_lock, flags);
-    return live;
-}
-
-static int sus_mount_ident_live(void)
-{
-    unsigned long flags;
-    int i, live = 0;
-
-    spin_lock_irqsave(&ident_lock, flags);
-    for (i = 0; i < READ_ONCE(n_ident); i++)
-        if (smp_load_acquire(&mount_ident[i].root_ino))
-            live++;
-    spin_unlock_irqrestore(&ident_lock, flags);
-    return live;
-}
-
 /* Reachability/effect counters, one line per hook: "installed" says nothing about
  * whether the rewrite ever happened. */
 static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
@@ -1370,7 +1130,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      "idmap=%d/%d  ident=%d/%d  hide=%d su_domain=%d\n"
                      "show_probes=%d/3 (show_vfsstat/show_mountinfo/show_vfsmnt)\n"
                      "ident: hits=%d learned_ids=%d full=%d dropped_dev=%d\n"
-                     "idmap: recycled_dropped=%d dropped_dev=%d\n"
+                     "idmap: recycled_dropped=%d dropped_dev=%d full=%d\n"
                      "sb: down=%d (probe=%d)\n"
                      "clone: walks=%d learned=%d (probe=%d)\n"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -1378,18 +1138,19 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
 #endif
                      "newmount: seen=%d recorded=%d pathfail=%d (probe=%d)\n"
                      "keep: prefixes=%d rescans=%d\n"
-                     "fdinfo: entry=%d hits=%d rewrites=%d nolabel=%d\n"
+                     "fdinfo: probes=%d entry=%d hits=%d rewrites=%d nolabel=%d\n"
                      "statx: entry=%d ret=%d hits=%d rewrites=%d nobuf=%d err=%d copyfail=%d nomap=%d "
                      "(sys=%d do=%d)\n",
-                     sus_mount_idmap_live(), n_idmap,
-                     sus_mount_ident_live(), READ_ONCE(n_ident), mount_registered,
+                     sus_mount_idmap_live(), sus_mount_idmap_used(),
+                     sus_mount_ident_live(), sus_mount_ident_used(), mount_registered,
                      (int)sus_mount_is_su_domain(),
                      n_show_probes,
                      atomic_read(&n_ident_hits), atomic_read(&n_ident_learned),
-                     atomic_read(&n_ident_full),
-                     atomic_read(&n_ident_dropped_dev),
-                     atomic_read(&n_idmap_recycled),
-                     atomic_read(&n_idmap_dropped_dev),
+                     sus_mount_ident_full(),
+                     sus_mount_ident_dropped_dev(),
+                     sus_mount_idmap_recycled(),
+                     sus_mount_idmap_dropped_dev(),
+                     sus_mount_idmap_full(),
                      atomic_read(&n_sb_down), (int)kp_sb_down_ok,
                      atomic_read(&n_clone_walks), atomic_read(&n_clone_learned),
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -1398,7 +1159,8 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      (int)kr_clone_ns_ok,
                      atomic_read(&n_newmnt_seen), atomic_read(&n_newmnt_recorded),
                      atomic_read(&n_newmnt_pathfail), (int)kr_newmnt_ok,
-                     n_mount_keep, atomic_read(&n_keep_rescans),
+                     sus_mount_prefix_count(), atomic_read(&n_keep_rescans),
+                     n_fdinfo_probes,
                      atomic_read(&n_fdinfo_entry), atomic_read(&n_fdinfo_hits),
                      atomic_read(&n_fdinfo_rewrites),
                      atomic_read(&n_fdinfo_nolabel),
@@ -1416,21 +1178,26 @@ module_param_cb(mount_stat, &sus_mount_stat_ops, NULL, 0400);
 static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
 {
     struct vfsmount *mnt = (struct vfsmount *)regs->regs[1];
+    struct sus_mount_view view;
     struct mount *r;
+    bool ours;
 
     if (!susfs_ptr_plausible(mnt))
         return 0;
     r = real_mount(mnt);
+    sus_mount_view_from_mount(&view, r, SUS_MOUNT_CTX_SHOW);
+    sus_mount_view_set_prefix(&view, sus_mount_path_is_ours(r->mnt_devname));
     /* Cheap path first, and NOT only the id: a KSU mount in a namespace the
      * marking scan never reached (the zygote's, hence every app's) keeps a normal
      * id - see the identity note above sus_mount_is_ours(). */
-    if (!sus_mount_is_ours(r)) {
+    ours = sus_mount_is_ours(r, SUS_MOUNT_KSU_ID_MIN, sus_mount_path_is_ours);
+    if (!ours) {
         /* This mount is not ours but carries this id right now, which is proof the
          * id was recycled if we ever learned it (see the idmap note above). */
         sus_mount_idmap_drop((int)r->mnt_id);
         /* mount_dbg: say why - the id, s_dev, root dentry and source are exactly
          * what sus_mount_is_ours() compared. */
-        if (mount_dbg && atomic_inc_return(&n_dbg_logged) <= 40)
+        if (mount_dbg && (unsigned int)atomic_inc_return(&n_dbg_logged) <= 40u)
             SUSFS_LOGI("sus_mount: hook: NOT ours id=%d s_dev=%u root=%px devname=%s\n",
                     r->mnt_id, (unsigned int)r->mnt.mnt_sb->s_dev,
                     r->mnt.mnt_root, r->mnt_devname ? r->mnt_devname : "none");
@@ -1438,7 +1205,8 @@ static int sus_mount_show_pre(struct kprobe *kp, struct pt_regs *regs)
     }
     /* domain gate, upstream patch:1561-1585: the su/ksu domain is not
      * touched at all, it must be able to see its own mounts. */
-    if (sus_mount_is_su_domain())
+    if (sus_mount_show_decide(&view, ours, sus_mount_is_su_domain()) ==
+        SUS_MOUNT_SHOW_VISIBLE)
         return 0;
     sus_mount_note_id(r);
     atomic_inc(&n_ident_hits);
@@ -1501,56 +1269,61 @@ static bool sus_mount_show_armed[SUS_MOUNT_SHOW_N];
 /* Interrupt/kprobe safe: read-only, no allocation. */
 static bool sus_mount_path_is_ours(const char *s)
 {
-    unsigned long flags;
-    bool hit = false;
-    int i;
-
-    if (!s)
-        return false;
-
-    spin_lock_irqsave(&mount_keep_lock, flags);
-    for (i = 0; i < n_mount_keep; i++) {
-        size_t len = strlen(mount_keep[i]);
-
-        if (len && !strncmp(s, mount_keep[i], len)) {
-            hit = true;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&mount_keep_lock, flags);
-    return hit;
+    return sus_mount_prefix_match(s);
 }
 
-/* Retro-fit upstream's "KSU mounts carry an id >= DEFAULT_KSU_MNT_ID" onto the mounts that
- * already exist.  Process context only (kmalloc + d_path + GFP_KERNEL allocation), called
- * from module load and the supercall enable path.  Upstream never needs this - it allocates
- * the big id while the mount is created (patch:676-693), the same allocation at a different
- * moment - and the id is genuinely allocated from the kernel's allocator, so the free the
- * kernel runs in mnt_free_id() (fs/namespace.c:249-251 on 6.12) is paired and does not WARN
- * (lib/idr.c:523-525): that is the whole reason we do not invent the number.  Nothing else
- * rewrites the field, so the assignment sticks until the mount is gone, and the id is reused
- * after the free like any allocator id. */
+/* Retro-fit upstream's "KSU mounts carry an id >= DEFAULT_KSU_MNT_ID" onto the
+ * mounts that already exist.  Process context only (kmalloc + d_path +
+ * ida_alloc_range with GFP_KERNEL); called from module load and from the
+ * supercall enable path.
+ *
+ * Upstream never needs this: it allocates the big id while the mount is being
+ * created (susfs_alloc_non_unshare_ksu_vfsmnt(), patch:676-693, whose
+ * ida_alloc_min(&mnt_id_ida, DEFAULT_KSU_MNT_ID, GFP_KERNEL) is the same
+ * allocation we do here, just at a different moment).  Two properties matter:
+ *   - the id is genuinely allocated from mnt_id_ida, so the ida_free() the
+ *     kernel runs in mnt_free_id() (fs/namespace.c:136-139) when the mount is
+ *     finally freed is paired and does not WARN (lib/idr.c:523-525).  This is
+ *     the whole reason we do not invent the number;
+ *   - nothing else rewrites the field, so the assignment sticks until the mount
+ *     is gone (which is what upstream assumes as well), and because the id now
+ *     belongs to the ida it is reused after the mount is freed - normal
+ *     allocator behaviour, not a leak.
+ */
 
-/* One namespace's mount list.  fs/mount.h documents the < 6.12 protocol as "namespace_sem
- * for read AND ns_lock"; namespace_sem is static in fs/namespace.c and down_read() is an
- * inline over rwsem internals, so a module can only take the ns_lock half - which keeps us
- * out of the kernel's own list readers and of every list mutation that takes it, while the
- * iteration bound covers the one that does not (umount_tree()'s list_del_init under
- * namespace_sem) and rcu_read_lock keeps a mount being torn down alive (they are freed
- * through call_rcu() in cleanup_mnt()) so a stale pointer cannot be reused under us.
+/* One namespace's mount list.  Split out of the driver below because the same work
+ * now has to happen in every reachable namespace, and the traversal protocol is
+ * per namespace.
  *
- * ID ALLOCATION happens BEFORE the lock, in a small batch and outside the rcu_read_lock() of
- * the walk: the allocator may sleep (ida_alloc_range() with GFP_KERNEL may allocate a radix
- * node; on >= 6.18 __xa_alloc() drops and retakes the xarray lock for the same reason) and
- * the loop ends up with a spinlock held on < 6.12 and under rcu_read_lock() on >= 6.12.  An
- * unused batch is handed back to the same allocator afterwards, so the pairing the kernel
- * expects stays intact.
+ * fs/mount.h documents that protocol as "namespace_sem for read AND ns_lock"
+ * (fs/namespace.c:704-713, :4484-4540), and WHICH half a module can take is what
+ * changed in 6.12 - the two are behind SUS_MOUNT_ITER_* and
+ * sus_mount_ns_walk_begin()/end(), so this loop is written once:
+ *   - below 6.12 the mounts hang off ns->list, down_read() is an inline over rwsem
+ *     internals and namespace_sem is static in fs/namespace.c, so only its ns_lock
+ *     half is reachable: it keeps us out of the kernel's own list readers and of
+ *     every list mutation that takes it (list_add/list_del under ns_lock), and the
+ *     iteration bound covers the only mutation that does not (umount_tree()'s
+ *     list_del_init under namespace_sem);
+ *   - from 6.12 they hang off an rb-tree (ns->mounts) that the kernel iterates under
+ *     namespace_sem, and ns_lock no longer guards it - so the ADDRESS of the static
+ *     namespace_sem is resolved at load time and taken for read around the walk.  If
+ *     that symbol cannot be resolved, sus_mount_ns_walk_begin() says so and we refuse
+ *     to walk (-ENOSYS) instead of iterating a tree the kernel may rebalance under us;
+ *   - either way rcu_read_lock keeps a mount that is being torn down alive: mounts
+ *     that were ever here are freed through call_rcu() in cleanup_mnt()
+ *     (fs/namespace.c:1144-1145), so a stale pointer picked up here cannot be
+ *     reused under us.
  *
- * >= 6.12 replaces all of that with namespace_sem plus an rb-tree (see SUS_MOUNT_ITER_FOR):
- * the lock is taken first because it may sleep, and the "still there" guarantee comes from
- * holding it, not from RCU.  The id source is version-split too (mnt_id_ida < 6.18,
- * mnt_id_xa >= 6.18, documented at the allocator state above). */
+ * ID ALLOCATION happens BEFORE the lock, in a small batch: sus_mount_ida_alloc() with
+ * GFP_KERNEL may allocate a radix node and therefore sleep, and this loop runs with a
+ * lock held.  A batch that is not fully used is handed back to the same allocator
+ * afterwards (allocated and freed there, so the pairing the kernel expects stays
+ * intact). */
 #define SUS_MOUNT_ID_BATCH 8
+/* Initial cap 16; the walk sets the effective cap and SUS_MOUNT_MAX_SCAN bounds its cost. */
+#define SUS_MOUNT_SCAN_PASSES 16
+#define SUS_MOUNT_SCAN_PASSES_MAX 256
 
 /* ---- control surface: which mounts are ours ---- */
 
@@ -1558,21 +1331,31 @@ static int sus_mount_mark_ksu_mounts(void);	/* changing the list rescans */
 
 static int sus_mount_keep_parse(const char *val, char dst[][SUS_MOUNT_KEEP_LEN], int max)
 {
-	char buf[SUS_MOUNT_KEEP_CMDLINE];
-	const char *p;
+	const char *p = val;
 	int n = 0;
 
-	strscpy(buf, val, sizeof(buf));
-	p = buf;
+	/* Scanned in place: the list is only read, never rewritten here.  It used to be copied into a
+	 * SUS_MOUNT_KEEP_CMDLINE-sized stack buffer, which was fine for 8 entries and is an 8 KB stack
+	 * frame for 64 - past what the kernel allows a function to use (the module is built with
+	 * -Wframe-larger-than=2048).  Copying bought nothing: the callers already hand over a
+	 * NUL-terminated string whose length they bounded, and trailing whitespace is skipped by the
+	 * tokenizer below.
+	 *
+	 * Contract, now that the copy is gone: @val must be NUL-terminated and shorter than
+	 * SUS_MOUNT_KEEP_CMDLINE - the tokenizer walks it directly, so a string without a terminator
+	 * would be read past its end (the old internal copy made that impossible by construction, at
+	 * the price of the frame above).  Every caller today rejects such a value before calling:
+	 * the proc/sysfs write path and the cached insmod parameter both strscpy() into a
+	 * SUS_MOUNT_KEEP_CMDLINE buffer (or refuse the value outright), so the bound holds here. */
 	while (*p) {
-		char *tok;
+		const char *tok;
 		int len;
 
 		while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')
 			p++;
 		if (!*p)
 			break;
-		tok = (char *)p;
+		tok = p;
 		while (*p && *p != ' ' && *p != ',' && *p != '\t' && *p != '\n' && *p != '\r')
 			p++;
 		len = (int)(p - tok);
@@ -1591,13 +1374,7 @@ static int sus_mount_keep_parse(const char *val, char dst[][SUS_MOUNT_KEEP_LEN],
 
 static void sus_mount_keep_commit(char dst[][SUS_MOUNT_KEEP_LEN], int n)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&mount_keep_lock, flags);
-	memset(mount_keep, 0, sizeof(mount_keep));
-	memcpy(mount_keep, dst, (size_t)n * SUS_MOUNT_KEEP_LEN);
-	n_mount_keep = n;
-	spin_unlock_irqrestore(&mount_keep_lock, flags);
+    (void)sus_mount_prefix_commit(dst, n);
 }
 
 static void sus_mount_keep_rescan(void)
@@ -1644,7 +1421,7 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 		cmd[i] = '\0';
 
 	if (!strcmp(cmd, "reset")) {
-		strscpy(staged[0], mount_keep_default, SUS_MOUNT_KEEP_LEN);
+		strscpy(staged[0], sus_mount_prefix_default(), SUS_MOUNT_KEEP_LEN);
 		sus_mount_keep_commit(staged, 1);
 		sus_mount_keep_rescan();
 		SUSFS_LOGI("sus_mount: prefix list reset to the default\n");
@@ -1677,12 +1454,7 @@ static int sus_mount_keep_command(const char *val, bool bare_list)
 			goto out;
 		}
 
-		spin_lock(&mount_keep_lock);
-		n = n_mount_keep;
-		if (n > SUS_MOUNT_KEEP_MAX)
-			n = SUS_MOUNT_KEEP_MAX;
-		memcpy(staged, mount_keep, (size_t)n * SUS_MOUNT_KEEP_LEN);
-		spin_unlock(&mount_keep_lock);
+		n = sus_mount_prefix_snapshot(staged);
 
 		{
 			bool found = false;
@@ -1737,28 +1509,194 @@ out:
 	return rc;
 }
 
+/* One consistent (length, entries) pair, taken under the lock, for BOTH read paths below.  They used
+ * to print straight out of the live array while sus_mount_keep_commit() was memset()ing and
+ * memcpy()ing over it, so a read racing a commit could report a count that no longer matched the
+ * entries it printed, or print an entry that was half old prefix and half new one.
+ *
+ * The caller prints from the copy and NOT under the lock: seq_printf() grows the seq buffer with
+ * kvmalloc(GFP_KERNEL) once the output passes the page, and that must not happen in an atomic
+ * section - which is also why the copy, not the printing, is what the lock covers.  A NULL @dst
+ * reports 0 entries rather than quietly reading the live array unlocked. */
+static int sus_mount_keep_snapshot(char (*dst)[SUS_MOUNT_KEEP_LEN])
+{
+    return sus_mount_prefix_snapshot(dst);
+}
+
+/* The list as one string, for the sysfs parameter read (whose buffer the kernel caps at PAGE_SIZE).
+ * With 64 entries the text can exceed that, so a cut is spelled out instead of looking like the end
+ * of the list - /proc/susfs_hide_mounts is the read that always shows all of them. */
 static int sus_mount_keep_format(char *buf, size_t size)
 {
-	int n = 0;
-	int i;
+	char (*snap)[SUS_MOUNT_KEEP_LEN];
+	int nents, i, n = 0;
+
+	snap = kvmalloc((size_t)SUS_MOUNT_KEEP_MAX * SUS_MOUNT_KEEP_LEN, GFP_KERNEL);
+	if (!snap)
+		return scnprintf(buf, size, "mount prefixes: (list unavailable: out of memory)\n");
+	nents = sus_mount_keep_snapshot(snap);
 
 	n += scnprintf(buf + n, size - n,
 		"mount prefixes: %d/%d, rescans=%d, recorded=%d, hidden_by_identity=%d, learned_ids=%d\n",
-		n_mount_keep, SUS_MOUNT_KEEP_MAX, atomic_read(&n_keep_rescans),
+		nents, SUS_MOUNT_KEEP_MAX, atomic_read(&n_keep_rescans),
 		atomic_read(&n_newmnt_recorded), atomic_read(&n_ident_hits),
 		atomic_read(&n_ident_learned));
 	n += scnprintf(buf + n, size - n, "prefixes:");
-	for (i = 0; i < n_mount_keep && n < (int)size - 64; i++)
-		n += scnprintf(buf + n, size - n, " %s", mount_keep[i]);
-	if (!n_mount_keep)
+	for (i = 0; i < nents && n < (int)size - SUS_MOUNT_KEEP_TRUNC_RESERVE; i++)
+		n += scnprintf(buf + n, size - n, " %s", snap[i]);
+	if (!nents)
 		n += scnprintf(buf + n, size - n, " (none - only KSU-range ids are hidden)");
+	else if (i < nents)
+		n += scnprintf(buf + n, size - n, " ... (%d more; cat /proc/susfs_hide_mounts for all)",
+			       nents - i);
 	n += scnprintf(buf + n, size - n, "\n");
+	kvfree(snap);
 	return n;
+}
+
+/* The same list straight into a seq_file, which is what /proc/susfs_hide_mounts reads: no fixed
+ * buffer, so 64 prefixes come back in full. */
+static void sus_mount_keep_show_seq(struct seq_file *m)
+{
+	char (*snap)[SUS_MOUNT_KEEP_LEN];
+	int nents, i;
+
+	snap = kvmalloc((size_t)SUS_MOUNT_KEEP_MAX * SUS_MOUNT_KEEP_LEN, GFP_KERNEL);
+	if (!snap) {
+		seq_puts(m, "mount prefixes: (list unavailable: out of memory)\n");
+		return;
+	}
+	nents = sus_mount_keep_snapshot(snap);
+
+	seq_printf(m, "mount prefixes: %d/%d, rescans=%d, recorded=%d, hidden_by_identity=%d, learned_ids=%d\n",
+		   nents, SUS_MOUNT_KEEP_MAX, atomic_read(&n_keep_rescans),
+		   atomic_read(&n_newmnt_recorded), atomic_read(&n_ident_hits),
+		   atomic_read(&n_ident_learned));
+	seq_puts(m, "prefixes:");
+	if (!nents)
+		seq_puts(m, " (none - only KSU-range ids are hidden)");
+	else
+		for (i = 0; i < nents; i++)
+			seq_printf(m, " %s", snap[i]);
+	seq_putc(m, '\n');
+	kvfree(snap);
+}
+
+/* ---- insmod parameters must not touch the guard-protected side --------------------------------
+ * module_param_cb()'s setter runs during load_module()'s parse_args(), i.e. BEFORE susfs_init() has
+ * reached susfs_imports_guard() and before this layer is up.  sus_mount_keep_command() is not
+ * import-free: committing the list takes the prefix data lock and the rescan walks the
+ * mount namespace - and _raw_spin_lock_irqsave is one of the imports the guard's table covers
+ * (imports_guard.c), so a loader that left it at zero jumped to address 0 before anything could refuse
+ * the load.  The setter therefore validates the shape and caches the raw value, and
+ * susfs_sus_mount_init() applies it through the same entry point once the guard has passed.
+ * mount_keep_ready marks the point after which the setter applies live, and sus_mount_keep_param_lock
+ * keeps the two orders from interleaving (the commit replaces the list, so a write landing between
+ * "ready = true" and the cached apply must not be clobbered by the older value).  (That guard table is
+ * not the whole import set: ordinary exports such as strscpy/kvmalloc are the loader's and the
+ * build-time System.map gate's business, so the validation below may use them.)
+ *
+ * One entry of that table is still reached from here on purpose: sus_mount_keep_param_lock is taken in
+ * parse_args(), and mutex_lock/mutex_unlock are in that table as well - so a loader that left those two
+ * at zero would jump to address 0 before susfs_init() could refuse the load.  It is not removable by a
+ * local change: the mutex is what orders "cache the value" against "apply the cached value", and the
+ * other mutual-exclusion primitives available here (_raw_spin_lock*, __rcu_read_*) are in that table
+ * too.  Closing it needs a lock-free publication of the cached value (store, then re-check the ready
+ * flag and apply live), which is a change of its own. */
+static char mount_keep_pending[SUS_MOUNT_KEEP_CMDLINE];
+static bool mount_keep_pending_given;
+static bool mount_keep_ready;
+static DEFINE_MUTEX(sus_mount_keep_param_lock);
+
+/* Validation only, through the same parser the command uses (limits and error codes cannot drift).
+ * No lock, no commit, no rescan - safe to call from parse_args(). */
+static int sus_mount_keep_list_check(const char *list)
+{
+	char (*dst)[SUS_MOUNT_KEEP_LEN];
+	int rc;
+
+	dst = kvmalloc_array(SUS_MOUNT_KEEP_MAX, SUS_MOUNT_KEEP_LEN, GFP_KERNEL);
+	if (!dst)
+		return -ENOMEM;
+	rc = sus_mount_keep_parse(list, dst, SUS_MOUNT_KEEP_MAX);
+	kvfree(dst);
+	return rc < 0 ? rc : 0;
+}
+
+/* The grammar sus_mount_keep_command() accepts, checked without running it: `reset`, `clear`,
+ * `set <list>`, `add <prefix>`, `del <prefix>`, or - the insmod form - a bare list.  @val is modified
+ * in place (trailing whitespace trimmed), which is why the caller hands over its own copy. */
+static int sus_mount_keep_check(char *val)
+{
+	const char *arg;
+	size_t i;
+
+	for (i = strlen(val); i > 0 && (val[i - 1] == '\n' || val[i - 1] == '\r' || val[i - 1] == ' '); i--)
+		val[i - 1] = '\0';
+
+	/* An empty value is not "set the list to nothing": that is what `clear` says, and silently emptying
+	 * the prefix list (which the built-in default otherwise seeds) is not something a typo should do. */
+	if (!val[0])
+		return -EINVAL;
+	if (!strcmp(val, "reset") || !strcmp(val, "clear"))
+		return 0;
+	if (!strncmp(val, "set ", 4))
+		return sus_mount_keep_list_check(val + 4);
+	if (!strncmp(val, "add ", 4) || !strncmp(val, "del ", 4)) {
+		arg = val + 4;
+		while (*arg == ' ')
+			arg++;
+		if (!*arg || strlen(arg) >= SUS_MOUNT_KEEP_LEN)
+			return -EINVAL;
+		/* parse_args runs before the list has any entry, so `del` could only fail later (-ENOENT). */
+		if (val[0] == 'd')
+			return -EINVAL;
+		return 0;
+	}
+	return sus_mount_keep_list_check(val);
+}
+
+/* The same trailing-whitespace rule the command applies ("echo" leaves a "\n" behind), used to tell an
+ * empty value from a real one on the live path as well. */
+static bool sus_mount_keep_value_empty(const char *val)
+{
+	size_t i;
+
+	for (i = strlen(val); i > 0; i--)
+		if (val[i - 1] != '\n' && val[i - 1] != '\r' && val[i - 1] != ' ')
+			return false;
+	return true;
 }
 
 static int sus_mount_keep_param_set(const char *val, const struct kernel_param *kp)
 {
-	return sus_mount_keep_command(val, true);
+	int rc;
+
+	mutex_lock(&sus_mount_keep_param_lock);
+	if (mount_keep_ready) {
+		bool empty = sus_mount_keep_value_empty(val);
+		bool too_long = strlen(val) >= SUS_MOUNT_KEEP_CMDLINE;
+
+		mutex_unlock(&sus_mount_keep_param_lock);
+		/* An empty value is not "set the list to nothing" - that is what `clear` says, and the
+		 * pre-init path refuses it for the same reason (see sus_mount_keep_check()).  A value that
+		 * does not fit the command buffer is refused too: its tail is cut off, and the cut can leave
+		 * an empty command behind, i.e. the same silent clear. */
+		return (empty || too_long) ? -EINVAL : sus_mount_keep_command(val, true);
+	}
+
+	/* parse_args(): validate and cache only - see mount_keep_pending.  Validate the value itself, not a
+	 * copy that was already truncated to the cache size. */
+	if (strlen(val) >= sizeof(mount_keep_pending)) {
+		mutex_unlock(&sus_mount_keep_param_lock);
+		return -EINVAL;
+	}
+	strscpy(mount_keep_pending, val, sizeof(mount_keep_pending));
+	rc = sus_mount_keep_check(mount_keep_pending);
+	if (!rc)
+		mount_keep_pending_given = true;
+	mutex_unlock(&sus_mount_keep_param_lock);
+	return rc;
 }
 
 static int sus_mount_keep_param_get(char *buf, const struct kernel_param *kp)
@@ -1775,10 +1713,7 @@ module_param_cb(hide_mounts, &sus_mount_keep_ops, NULL, 0600);
 
 static int sus_mount_keep_proc_show(struct seq_file *m, void *v)
 {
-	char buf[512];
-
-	sus_mount_keep_format(buf, sizeof(buf));
-	seq_puts(m, buf);
+	sus_mount_keep_show_seq(m);
 	return 0;
 }
 
@@ -1787,7 +1722,7 @@ static int sus_mount_keep_proc_open(struct inode *inode, struct file *file)
 	/* 0777 node + this check, like every other control node: a restrictive mode would
 	 * answer EACCES (advertising that the node exists) before sus_path could answer
 	 * ENOENT. */
-	if (current_uid().val != 0)
+	if (!susfs_control_visible())
 		return -ENOENT;
 	return single_open(file, sus_mount_keep_proc_show, NULL);
 }
@@ -1795,23 +1730,32 @@ static int sus_mount_keep_proc_open(struct inode *inode, struct file *file)
 static ssize_t sus_mount_keep_proc_write(struct file *file, const char __user *buf,
 					 size_t len, loff_t *off)
 {
-	char cmd[SUS_MOUNT_KEEP_CMDLINE];
+	char *cmd;
 	int rc;
 
 	/* Same reason as the open check: an fd opened before the process dropped
 	 * privileges must not become a way in. */
-	if (current_uid().val != 0)
+	if (!susfs_control_visible())
 		return -ENOENT;
 	if (len == 0)
 		return 0;
-	if (len >= sizeof(cmd))
+	/* On the heap, not on the stack: one write may carry the whole list, so the buffer is sized for
+	 * SUS_MOUNT_KEEP_MAX prefixes - 8 KB now that the list holds 64, and no function may use that
+	 * much stack. */
+	if (len >= SUS_MOUNT_KEEP_CMDLINE)
 		return -EINVAL;
-	if (copy_from_user(cmd, buf, len))
+	cmd = kvmalloc(len + 1, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	if (copy_from_user(cmd, buf, len)) {
+		kvfree(cmd);
 		return -EFAULT;
+	}
 	cmd[len] = '\0';
 
 	/* Commands only: a typo must not silently replace the list. */
 	rc = sus_mount_keep_command(cmd, false);
+	kvfree(cmd);
 	if (rc)
 		return rc;
 	return len;
@@ -1827,31 +1771,28 @@ static const struct proc_ops sus_mount_keep_proc_ops = {
 
 static struct proc_dir_entry *sus_mount_keep_entry;
 
-static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long min)
+static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long min,
+                             bool *more, unsigned int *seen_out)
 {
     int batch[SUS_MOUNT_ID_BATCH];
-    int n_batch = 0, used = 0;
-    SUS_MOUNT_ITER_TYPE pos;
+    /* The ids the mounts already owned, so they can be handed back to the kernel's ida once
+     * the locks are dropped.  Overwriting r->mnt_id without returning the old value leaked one
+     * id per marked mount: mnt_free_id() at teardown frees whatever the field holds THEN (the
+     * new one), so the original ida_alloc never had a matching ida_free.  Same size as the
+     * batch, because at most one old id is produced per id consumed. */
+    int replaced[SUS_MOUNT_ID_BATCH];
+    int n_batch = 0, used = 0, n_replaced = 0;
+    struct sus_mount_ns_iter *iter;
+    struct mount *r;
     unsigned int seen = 0;
     int scan_logged = 0;
     int marked = 0;
     unsigned int n_devname = 0, n_dpath_ok = 0, n_dpath_err = 0;
+    *more = false;
+    *seen_out = 0;
     unsigned int n_skipped_ns = 0, n_skipped_marked = 0;
     bool hit_cap = false;
-    bool failed = false;
     int i;
-
-    /* The namespace lock first, and BEFORE any id is taken out of the allocator:
-     * on >= 6.12 this is namespace_sem (down_read, i.e. it may sleep) and it is the
-     * only thing that makes a live namespace's rb-tree walkable; on < 6.12 it is a
-     * no-op and the ns_lock is taken below instead.  Refusing here is a deliberate
-     * fail-closed: the caller reports it (see susfs_sus_mount_supercall), and no id
-     * has been allocated yet so nothing leaks either way. */
-    if (!sus_mount_ns_walk_begin()) {
-        pr_warn("sus_mount: namespace_sem could not be resolved at load time - refusing to walk ns %p without the lock the kernel's own mount-table iterator holds (mounts stay unmarked)\n",
-                ns);
-        return -ENOSYS;
-    }
 
     for (i = 0; i < SUS_MOUNT_ID_BATCH; i++) {
         int id = sus_mount_ida_alloc();
@@ -1867,19 +1808,20 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         batch[n_batch++] = id;
     }
     if (!n_batch) {
-        pr_warn("sus_mount: could not allocate KSU-range ids for ns %p - that namespace is left unmarked\n",
-                ns);
-        sus_mount_ns_walk_end();
+        pr_warn("sus_mount: could not allocate KSU-range ids for ns %p - that namespace is left unmarked", ns);
         return 0;
     }
 
-    rcu_read_lock();
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-    SUS_MOUNT_NS_LOCK(ns);
-#endif
-    SUS_MOUNT_ITER_FOR(ns, pos) {
+    iter = sus_mount_ns_iter_begin(ns);
+    if (!iter) {
+        pr_warn("sus_mount: could not lock ns %p for the mount scan (mounts stay unmarked)", ns);
+        for (i = 0; i < n_batch; i++)
+            sus_mount_ida_release(batch[i]);
+        return -ENOSYS;
+    }
+
+    while ((r = sus_mount_ns_iter_next(iter))) {
         struct path mnt_path;
-        struct mount *r;
         const char *shown;
         char *dp;
         int new_id;
@@ -1888,15 +1830,7 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
             hit_cap = true;
             break;
         }
-        r = SUS_MOUNT_ITER_MOUNT(pos);
-        /* < 6.12: proc_mounts cursors are fake mounts anchored in this same list
-         * (fs/namespace.c mnt_is_cursor()).  >= 6.12: there is no cursor mount any
-         * more, and the equivalent test is that the mount is really attached to a
-         * namespace's tree (mnt_node linked) - see SUS_MOUNT_MNT_NOT_IN_NS(). */
-        if (SUS_MOUNT_MNT_NOT_IN_NS(r, ns)) {
-            n_skipped_ns++;
-            continue;
-        }
+        /* The iterator already filtered cursors and stale mounts. */
         /* Anything already carrying a KSU-range id: the idempotency guard for a re-enable (a
          * second id for the same mount would leak the first for its lifetime) AND the cover
          * for KernelSU's own mounts, which this kernel already hands such an id to - measured
@@ -1909,47 +1843,62 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         if ((unsigned int)r->mnt_id >= SUS_MOUNT_KSU_ID_MIN) {
             n_skipped_marked++;
             sus_mount_idmap_add((int)r->mnt_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
-            sus_mount_ident_add(r);
+            sus_mount_ident_add(r, mount_dbg);
             continue;
         }
 
-        if (sus_mount_path_is_ours(r->mnt_devname)) {
-            n_devname++;
-            shown = r->mnt_devname;
-        } else {
-            /* meta-overlayfs style: the source is /dev/block/loopNN, so only the
-             * mount point says /data/adb/... .  d_path() of {mnt, mnt_root} is the
-             * mountpoint path show_mountinfo() prints. */
-            mnt_path.mnt = &r->mnt;
-            mnt_path.dentry = r->mnt.mnt_root;
-            dp = sus_mount_d_path(&mnt_path, buf, PATH_MAX);
-            /* Diagnostic while the matching rule is being validated: the first few
-             * mounts show what d_path() actually renders for them. */
-            if (scan_logged < 40) {
-                scan_logged++;
-                SUSFS_LOGI("sus_mount: scan %s -> %s\n", r->mnt_devname,
-                        IS_ERR_OR_NULL(dp) ? "(d_path failed)" : dp);
+        {
+            struct sus_mount_view view;
+            bool devname_ours, path_ours = false;
+
+            sus_mount_view_from_mount(&view, r, SUS_MOUNT_CTX_SCAN);
+            devname_ours = sus_mount_path_is_ours(r->mnt_devname);
+            if (devname_ours) {
+                n_devname++;
+                shown = r->mnt_devname;
+            } else {
+                /* meta-overlayfs style: the source is /dev/block/loopNN, so only the
+                 * mount point says /data/adb/... .  d_path() of {mnt, mnt_root} is the
+                 * mountpoint path show_mountinfo() prints. */
+                mnt_path.mnt = &r->mnt;
+                mnt_path.dentry = r->mnt.mnt_root;
+                dp = sus_mount_d_path(&mnt_path, buf, PATH_MAX);
+                /* Diagnostic while the matching rule is being validated: the first few
+                 * mounts show what d_path() actually renders for them. */
+                if (scan_logged < 40) {
+                    scan_logged++;
+                    SUSFS_LOGI("sus_mount: scan %s -> %s\n", r->mnt_devname,
+                            IS_ERR_OR_NULL(dp) ? "(d_path failed)" : dp);
+                }
+                if (IS_ERR_OR_NULL(dp)) {
+                    n_dpath_err++;
+                    continue;
+                }
+                n_dpath_ok++;
+                sus_mount_view_set_path(&view, dp, strlen(dp));
+                path_ours = sus_mount_path_is_ours(dp);
+                if (!path_ours)
+                    continue;
+                shown = dp;
             }
-            if (IS_ERR_OR_NULL(dp)) {
-                n_dpath_err++;
+            sus_mount_view_set_prefix(&view, devname_ours || path_ours);
+            if (sus_mount_record_decide(&view, devname_ours, path_ours) !=
+                SUS_MOUNT_RECORD_TAKE)
                 continue;
-            }
-            n_dpath_ok++;
-            if (!sus_mount_path_is_ours(dp))
-                continue;
-            shown = dp;
         }
 
         if (used >= n_batch) {
-            pr_warn("sus_mount: id batch exhausted in ns %p, remaining mounts left unmarked\n",
-                    ns);
-            failed = true;
+            /* Not an error: the batch is allocated before the lock (ida_alloc_range() may
+             * sleep) and so bounds one pass, not the scan.  The caller runs another pass. */
+            *more = true;
             break;
         }
         new_id = batch[used++];
         SUSFS_LOGI("sus_mount: marked mnt_id %d -> %d (%s, devname %s)\n",
                 r->mnt_id, new_id, shown,
                 r->mnt_devname ? r->mnt_devname : "none");
+        if (n_replaced < (int)ARRAY_SIZE(replaced))
+            replaced[n_replaced++] = r->mnt_id;
         r->mnt_id = new_id;
         /* After the id is replaced, exactly like upstream: the climb starts at a
          * mount that now carries a KSU-range id and stops at the first ancestor
@@ -1957,28 +1906,27 @@ static int sus_mount_scan_ns(struct mnt_namespace *ns, char *buf, unsigned long 
         sus_mount_idmap_add(new_id, sus_mount_shown_id(r), r->mnt.mnt_sb->s_dev);
         /* And the identity, so the same filesystem mounted in another namespace
          * (where this scan cannot reach) is recognised by the hide hooks. */
-        sus_mount_ident_add(r);
+        sus_mount_ident_add(r, mount_dbg);
         marked++;
     }
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-    SUS_MOUNT_NS_UNLOCK(ns);
-#endif
-    rcu_read_unlock();
-    sus_mount_ns_walk_end();
+    sus_mount_ns_iter_end(iter);
 
     /* Hand back whatever the batch did not use. */
     for (i = used; i < n_batch; i++)
         sus_mount_ida_release(batch[i]);
 
+    /* ... and the ids the marked mounts used to own: the kernel frees r->mnt_id at teardown,
+     * which is now the new id, so without this the original id is lost for good. */
+    for (i = 0; i < n_replaced; i++)
+        sus_mount_ida_release(replaced[i]);
+
     if (hit_cap)
         pr_warn("sus_mount: walk of ns %p stopped after %u entries (cap %d), result may be incomplete\n",
                 ns, seen, SUS_MOUNT_MAX_SCAN);
-    if (failed)
-        pr_warn("sus_mount: marking in ns %p stopped early, %d mount(s) marked\n",
-                ns, marked);
     SUSFS_LOGI("sus_mount: ns %p: seen=%u devname_hits=%u dpath_ok=%u dpath_err=%u skipped(other ns/cursor)=%u skipped(already marked)=%u marked=%d ids_alloc=%d\n",
             ns, seen, n_devname, n_dpath_ok, n_dpath_err, n_skipped_ns,
             n_skipped_marked, marked, n_batch);
+    *seen_out = seen;
     return marked;
 }
 
@@ -1986,10 +1934,13 @@ static int sus_mount_mark_ksu_mounts(void)
 {
     char *buf;
     unsigned long min;
-    int marked;
+    int marked = 0;
+    unsigned int pass, max_passes = SUS_MOUNT_SCAN_PASSES;
+    unsigned int want, afford;
+    bool more = false;
 
-    /* Fail closed: without the release's full allocator we cannot own a real id, and a
-     * self-made id would leave an ida_free WARN behind on umount (< 6.18). */
+    /* Fail closed: without all three symbols we cannot own a real id, and a
+     * self-made id would leave an ida_free WARN behind on umount. */
     if (!sus_mount_ida_ready()) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
         pr_warn("sus_mount: NOT marking: mnt_id_xa=%s __xa_alloc=%s __xa_erase=%s must all be supplied; min_mnt_id stays false, so the feature does nothing\n",
@@ -2020,19 +1971,45 @@ static int sus_mount_mark_ksu_mounts(void)
         return -ENOMEM;
     }
 
-    /* ONE namespace: the caller's.  A sweep over every namespace reachable from the task list
-     * was tried and is NOT done: walking another namespace's mounts is only safe under
-     * namespace_sem, and holding it across N namespaces means holding it while other tasks try
-     * to mount.  The zygote's copy of a KSU mount (the one every app inherits) is reached
-     * through the identity table instead - same superblock, same root dentry, accepted by the
-     * hide hooks as well as a KSU-range id, with no cross-namespace walk at all. */
-    marked = sus_mount_scan_ns(current->nsproxy->mnt_ns, buf, min);
+    /* ONE namespace: the caller's.  A sweep over every namespace reachable from the
+     * task list is NOT done here: it would walk mount tables that other tasks are
+     * mounting into and umounting from, and from 6.12 that means holding namespace_sem
+     * for read across an unbounded number of foreign namespaces (below 6.12 only the
+     * ns_lock half is reachable at all - see the protocol note above sus_mount_scan_ns).
+     * The one foreign namespace that IS walked is the copy copy_mnt_ns() has just built
+     * for the caller, from its own probe - see the clone note above.
+     *
+     * The zygote's copy of a KSU mount (the one every app inherits) is reached
+     * through the identity table instead: same superblock, same root dentry, and
+     * the hide hooks accept that as well as a KSU-range id, with no cross-namespace
+     * walk at all.  That is what closes the leak this file's header describes. */
+    /* One pass is bounded by SUS_MOUNT_ID_BATCH, because the ids have to be allocated before
+     * ns_lock is taken (ida_alloc_range() may sleep).  A module store with more bind mounts
+     * than that left the rest unmarked and visible in /proc/mounts, so run passes until the
+     * scan reports nothing more to mark - capped, so a namespace that grows under us cannot
+     * spin here. */
+    for (pass = 0; pass < max_passes; pass++) {
+        unsigned int seen = 0;
+        int n = sus_mount_scan_ns(current->nsproxy->mnt_ns, buf, min, &more, &seen);
+
+        if (n > 0)
+            marked += n;
+        if (!more)
+            break;
+        /* The walk's count sets the passes; SUS_MOUNT_MAX_SCAN bounds passes*seen; past it, count and warn once. */
+        want = DIV_ROUND_UP(seen, SUS_MOUNT_ID_BATCH) + 1;
+        afford = max(SUS_MOUNT_MAX_SCAN / max(seen, 1u), 1u);
+        max_passes = clamp_t(unsigned int, min(want, afford), 1u, SUS_MOUNT_SCAN_PASSES_MAX);
+    }
+    if (more)
+        pr_warn("sus_mount: still more mounts to mark after %u passes of %d (%d marked); raise SUS_MOUNT_MAX_SCAN or SUS_MOUNT_ID_BATCH\n",
+                max_passes, SUS_MOUNT_ID_BATCH, marked);
 
     kfree(buf);
 
     if (marked > 0)
         SUSFS_LOGI("sus_mount: %d KSU mount(s) marked with real ids from the kernel's own mount-id allocator (>= %llu), %d identity record(s) cached\n",
-                marked, DEFAULT_KSU_MNT_ID, READ_ONCE(n_ident));
+                marked, DEFAULT_KSU_MNT_ID, sus_mount_ident_used());
     else if (marked < 0)
         SUSFS_LOGI("sus_mount: scan refused (%d), nothing marked - the reason is the pr_warn above\n",
                 marked);
@@ -2050,19 +2027,6 @@ int susfs_sus_mount_init(void)
         (void *)find_kernel_symbol_exact("security_cred_getsecid");
     pfn_d_path = (void *)find_kernel_symbol_exact("d_path");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-    /* Two sources per address, in this order, and the log names the one that won: (1) the
-     * in-kernel name lookup (find_kernel_symbol_exact(), which needs CONFIG_KALLSYMS_ALL for a
-     * static data symbol - GKI sets it); (2) the loader-filled undefined symbol (`mnt_id_xa`
-     * and friends above), rewritten from /proc/kallsyms by tools/susfs_insmod.c or ksud insmod
-     * before init_module(2) - the source that has to work, since 6.18 has no usable export for
-     * the mount-id allocator.  When neither supplied an address the pointer stays NULL and the
-     * readiness check refuses, naming every missing piece; a disagreement between the two is
-     * reported as well, since both are looked up BY NAME.
-     *
-     * The loader addresses are read into locals first: `&symbol` is an undefined symbol of this
-     * module, known only after the loader or the kernel resolved it, and testing it through a
-     * variable keeps the compiler from folding the test away as "address of an object is never
-     * NULL" (-Waddress, an error in GKI builds). */
     void *loader_xa = (void *)&mnt_id_xa;
     void *loader_alloc = (void *)&__xa_alloc;
     void *loader_erase = (void *)&__xa_erase;
@@ -2105,19 +2069,8 @@ int susfs_sus_mount_init(void)
     pfn_ida_free = (void *)find_kernel_symbol_exact("ida_free");
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    /* >= 6.12 has no ns_lock: the per-namespace mount collection is an rb-tree and the
-     * only lock that makes it walkable is namespace_sem, the same one the kernel's own
-     * /proc/mounts iterator takes for read (fs/namespace.c m_start()/m_stop()).  It is
-     * `static DECLARE_RWSEM(namespace_sem)` there, so it is not an exported symbol -
-     * resolved by name like mnt_id_ida above, which works because GKI sets
-     * CONFIG_KALLSYMS_ALL.  A NULL here turns the scan into a refusal, never into an
-     * unlocked walk of a tree another task is rotating. */
     sus_mount_namespace_sem = (struct rw_semaphore *)find_kernel_symbol_exact("namespace_sem");
-    /* put_mnt_ns() releases the reference the copy_mnt_ns probe takes on the namespace it
-     * records (see the deferred walk above).  It is a global in fs/namespace.c, so
-     * KALLSYMS has it; without it nothing is queued, which is the fail-closed direction -
-     * the ids of a namespace created after the enable are then only picked up by a later
-     * scan. */
+    sus_mount_ns_iter_set_sem(sus_mount_namespace_sem);
     pfn_put_mnt_ns = (void *)find_kernel_symbol_exact("put_mnt_ns");
 #endif
 
@@ -2178,9 +2131,11 @@ int susfs_sus_mount_init(void)
      * /proc/susfs_hide_mounts) - a container at /data/local/tmp/ubuntu2 needs its own
      * prefix to be hidden at all. */
     {
-        char staged[SUS_MOUNT_KEEP_MAX][SUS_MOUNT_KEEP_LEN] = { { 0 } };
+        /* One entry is all this needs: an array sized for the whole list would be 8 KB of stack here
+         * (SUS_MOUNT_KEEP_MAX is 64 now), and commit() only copies the one row it is told about. */
+        char staged[1][SUS_MOUNT_KEEP_LEN] = { { 0 } };
 
-        strscpy(staged[0], mount_keep_default, SUS_MOUNT_KEEP_LEN);
+        strscpy(staged[0], sus_mount_prefix_default(), SUS_MOUNT_KEEP_LEN);
         sus_mount_keep_commit(staged, 1);
     }
 
@@ -2195,8 +2150,70 @@ int susfs_sus_mount_init(void)
         SUSFS_LOGI("sus_mount: /proc/susfs_hide_mounts not created (expose_proc=%d lsm=%d)\n",
                 (int)susfs_expose_proc, (int)sus_path_lsm_active());
     }
+
+    /* Apply what the insmod parameter cached (see mount_keep_pending): the import guard has passed and
+     * this layer is up.  Applied AFTER the default seed above on purpose - an explicit
+     * hide_mounts=<list> is what the operator asked for, instead of being silently replaced by the
+     * built-in default (the same shape as hide_modules in susfs_hide_syms.c).  From here on the setter
+     * applies live. */
+    mutex_lock(&sus_mount_keep_param_lock);
+    mount_keep_ready = true;
+    if (mount_keep_pending_given) {
+        int rc = sus_mount_keep_command(mount_keep_pending, true);
+
+        if (rc)
+            pr_warn("sus_mount: applying hide_mounts=\"%s\" from insmod failed %d - that prefix list is not in effect\n",
+                    mount_keep_pending, rc);
+    }
+    mutex_unlock(&sus_mount_keep_param_lock);
     return 0;
 }
+
+#define SM_SHOW_HOOK(idx, kp_, tgt, nm) \
+    static const struct susfs_hook_probe sm_show_probe_##idx = { .kp = kp_ }; \
+    static struct susfs_hook sm_show_hook_##idx = { \
+        .owner = "sus_mount", .name = nm, .target = tgt, \
+        .probes = &sm_show_probe_##idx, .nprobes = 1, \
+    }
+
+SM_SHOW_HOOK(0, &kp_vfsstat, SUSFS_HOOK_TARGET_SHOW_VFSSTAT, "show_vfsstat");
+SM_SHOW_HOOK(1, &kp_mountinfo, SUSFS_HOOK_TARGET_SHOW_MOUNTINFO, "show_mountinfo");
+SM_SHOW_HOOK(2, &kp_vfsmnt, SUSFS_HOOK_TARGET_SHOW_VFSMNT, "show_vfsmnt");
+
+static struct susfs_hook *const sm_show_hooks[SUS_MOUNT_SHOW_N] = {
+    &sm_show_hook_0, &sm_show_hook_1, &sm_show_hook_2,
+};
+
+static const struct susfs_hook_probe sm_statx_probe = { .kr = &kr_statx };
+static struct susfs_hook sm_statx_hook = {
+    .owner = "sus_mount", .name = "__arm64_sys_statx",
+    .target = SUSFS_HOOK_TARGET_ARM64_SYS_STATX,
+    .probes = &sm_statx_probe, .nprobes = 1,
+};
+static const struct susfs_hook_probe sm_statx_do_probe = { .kr = &kr_statx_do };
+static struct susfs_hook sm_statx_do_hook = {
+    .owner = "sus_mount", .name = "do_statx",
+    .target = SUSFS_HOOK_TARGET_DO_STATX,
+    .probes = &sm_statx_do_probe, .nprobes = 1,
+};
+static const struct susfs_hook_probe sm_sb_down_probe = { .kp = &kp_sb_down };
+static struct susfs_hook sm_sb_down_hook = {
+    .owner = "sus_mount", .name = "generic_shutdown_super",
+    .target = SUSFS_HOOK_TARGET_GENERIC_SHUTDOWN_SUPER,
+    .probes = &sm_sb_down_probe, .nprobes = 1,
+};
+static const struct susfs_hook_probe sm_clone_ns_probe = { .kr = &kr_clone_ns };
+static struct susfs_hook sm_clone_ns_hook = {
+    .owner = "sus_mount", .name = "copy_mnt_ns",
+    .target = SUSFS_HOOK_TARGET_COPY_MNT_NS,
+    .probes = &sm_clone_ns_probe, .nprobes = 1,
+};
+static const struct susfs_hook_probe sm_newmnt_probe = { .kr = &kr_newmnt };
+static struct susfs_hook sm_newmnt_hook = {
+    .owner = "sus_mount", .name = "attach_recursive_mnt",
+    .target = SUSFS_HOOK_TARGET_ATTACH_RECURSIVE_MNT,
+    .probes = &sm_newmnt_probe, .nprobes = 1,
+};
 
 /* One unregister path for both callers (module exit and the disable supercall):
  * two copies drifted apart once already in this project, leaving a hook armed
@@ -2205,57 +2222,56 @@ static void sus_mount_unregister(void)
 {
     int i;
 
-    if (!mount_registered)
+    /* Hold the control mutex across the check and the unregistering: see its definition for
+     * why two concurrent arm/disarm paths cannot be allowed to interleave here. */
+    mutex_lock(&sus_mount_ctl_lock);
+    if (!mount_registered) {
+        mutex_unlock(&sus_mount_ctl_lock);
         return;
+    }
     /* Per probe: with independent registration the list can be partial, and
      * unregister_kprobe() on a probe that never armed walks lists it is not on. */
     for (i = 0; i < SUS_MOUNT_SHOW_N; i++) {
         if (!sus_mount_show_armed[i])
             continue;
-        unregister_kprobe(sus_mount_show_probes[i]);
+        susfs_hook_unregister(sm_show_hooks[i]);
         sus_mount_show_armed[i] = false;
     }
     n_show_probes = 0;
-    if (kr_fdinfo_ok) {
-        unregister_kretprobe(&kr_fdinfo);
-        kr_fdinfo_ok = false;
-    }
+    if (kr_fdinfo_ok)
+        sus_mount_fdinfo_disarm();
     if (kr_statx_ok) {
-        unregister_kretprobe(&kr_statx);
+        susfs_hook_unregister(&sm_statx_hook);
         kr_statx_ok = false;
     }
     if (kr_statx_do_ok) {
-        unregister_kretprobe(&kr_statx_do);
+        susfs_hook_unregister(&sm_statx_do_hook);
         kr_statx_do_ok = false;
     }
     if (kp_sb_down_ok) {
-        unregister_kprobe(&kp_sb_down);
+        susfs_hook_unregister(&sm_sb_down_hook);
         kp_sb_down_ok = false;
     }
     if (kr_clone_ns_ok) {
-        unregister_kretprobe(&kr_clone_ns);
+        susfs_hook_unregister(&sm_clone_ns_hook);
         kr_clone_ns_ok = false;
     }
     if (kr_newmnt_ok) {
-        unregister_kretprobe(&kr_newmnt);
+        susfs_hook_unregister(&sm_newmnt_hook);
         kr_newmnt_ok = false;
     }
     mount_registered = false;
+    mutex_unlock(&sus_mount_ctl_lock);
 }
 
 void susfs_sus_mount_exit(void)
 {
-    unsigned long flags;
-
     if (sus_mount_keep_entry) {
         proc_remove(sus_mount_keep_entry);
         sus_mount_keep_entry = NULL;
     }
     sus_mount_unregister();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    /* The probe is unregistered above, so nothing new can be recorded; wait the worker
-     * out and release whatever is still recorded, or a queued namespace reference would
-     * outlive the module. */
     sus_mount_learn_stop();
 #endif
     /* Marked mnt_ids are deliberately NOT restored: upstream assigns an id once
@@ -2269,23 +2285,22 @@ void susfs_sus_mount_exit(void)
      * an unmounted module image cannot be kept alive by this table.  The records
      * themselves stay; after exit nothing compares against them (the hide hooks are
      * unregistered above) and a later enable re-learns them. */
-    WRITE_ONCE(n_ident, 0);
+    sus_mount_ident_reset();
 
-    /* The id map, on the other hand, IS dropped: it is keyed by an id the kernel
-     * recycles, and for as long as the module is disabled nothing observes a
-     * recycle.  A re-enable re-learns every pair from the mounts it scans. */
-    spin_lock_irqsave(&idmap_lock, flags);
-    memset(mount_idmap, 0, sizeof(mount_idmap));
-    n_idmap = 0;
-    spin_unlock_irqrestore(&idmap_lock, flags);
+    /* The id map is dropped: it is keyed by an id the kernel recycles, and for
+     * as long as the module is disabled nothing observes a recycle. */
+    sus_mount_idmap_reset();
 }
 
 static int sus_mount_register(void)
 {
     int rc, i;
 
-    if (mount_registered)
+    mutex_lock(&sus_mount_ctl_lock);
+    if (mount_registered) {
+        mutex_unlock(&sus_mount_ctl_lock);
         return 0;
+    }
 
     /* The three mount-table hooks, registered INDEPENDENTLY.  They used to be fatal on the
      * first failure and silent about which one it was: -EINVAL from register_kprobe() (its
@@ -2299,9 +2314,9 @@ static int sus_mount_register(void)
      * armed is on mount_stat as `show_probes=<n>/3`, which makes a partial hide visible instead
      * of silently smaller.  Only "none of the three" is fatal. */
     for (i = 0; i < SUS_MOUNT_SHOW_N; i++) {
-        rc = register_kprobe(sus_mount_show_probes[i]);
-        if (rc) {
-            pr_warn("sus_mount: register_kprobe(%s) failed %d - that file keeps showing our mounts\n",
+        rc = susfs_hook_register(sm_show_hooks[i]);
+        if (rc < 0) {
+            pr_warn("sus_mount: hook_register(%s) failed %d - that file keeps showing our mounts\n",
                     sus_mount_show_names[i], rc);
             continue;
         }
@@ -2310,26 +2325,25 @@ static int sus_mount_register(void)
     }
     if (!n_show_probes) {
         pr_err("sus_mount: none of show_vfsstat/show_mountinfo/show_vfsmnt could be hooked - not reporting the feature as enabled\n");
+        mutex_unlock(&sus_mount_ctl_lock);
         return -EINVAL;
     }
     /* The two id rewrites are optional on their own: without them the mount
      * lines are still hidden, so a missing symbol must not take the rest down -
      * but each failure is named, because it leaves the ids visible in exactly
      * the place upstream rewrites them. */
-    rc = register_kretprobe(&kr_fdinfo);
+    rc = sus_mount_fdinfo_arm();
     if (rc)
-        pr_warn("sus_mount: register_kretprobe(seq_show) failed %d - fdinfo keeps printing the real mnt_id\n", rc);
-    else
-        kr_fdinfo_ok = true;
-    rc = register_kretprobe(&kr_statx);
-    if (rc) {
-        pr_warn("sus_mount: register_kretprobe(__arm64_sys_statx) failed %d - statx keeps returning the real stx_mnt_id\n", rc);
+        pr_warn("sus_mount: the fdinfo probe could not be armed %d - /proc/<pid>/fdinfo keeps printing the real mnt_id\n", rc);
+    rc = susfs_hook_register(&sm_statx_hook);
+    if (rc < 0) {
+        pr_warn("sus_mount: hook_register(__arm64_sys_statx) failed %d - statx keeps returning the real stx_mnt_id\n", rc);
     } else {
         kr_statx_ok = true;
     }
-    rc = register_kretprobe(&kr_statx_do);
-    if (rc) {
-        pr_warn("sus_mount: register_kretprobe(do_statx) failed %d - the second statx landing point is not armed\n", rc);
+    rc = susfs_hook_register(&sm_statx_do_hook);
+    if (rc < 0) {
+        pr_warn("sus_mount: hook_register(do_statx) failed %d - the second statx landing point is not armed\n", rc);
     } else {
         kr_statx_do_ok = true;
     }
@@ -2337,32 +2351,36 @@ static int sus_mount_register(void)
      * filesystem is unmounted, and the numbers the records are keyed by do get
      * reused (measured).  A missing symbol means records can outlive their fs and
      * falsely match another one, so say so instead of quietly degrading. */
-    rc = register_kprobe(&kp_sb_down);
-    if (rc)
-        pr_warn("sus_mount: register_kprobe(generic_shutdown_super) failed %d - records are NOT dropped when their filesystem is unmounted, a reused s_dev can match an unrelated mount\n",
+    rc = susfs_hook_register(&sm_sb_down_hook);
+    if (rc < 0) {
+        pr_warn("sus_mount: hook_register(generic_shutdown_super) failed %d - records are NOT dropped when their filesystem is unmounted, a reused s_dev can match an unrelated mount\n",
                 rc);
-    else
+    } else {
         kp_sb_down_ok = true;
+    }
     /* Optional as well: without it a namespace copied after the enable keeps
      * working for the mount TABLE (identity hides the lines) but fdinfo/statx stay
      * inconsistent until somebody reads a mount table in that namespace. */
-    rc = register_kretprobe(&kr_clone_ns);
-    if (rc)
-        pr_warn("sus_mount: register_kretprobe(copy_mnt_ns) failed %d - ids of mounts in a namespace copied later are only learned when its mount table is read\n",
+    rc = susfs_hook_register(&sm_clone_ns_hook);
+    if (rc < 0) {
+        pr_warn("sus_mount: hook_register(copy_mnt_ns) failed %d - ids of mounts in a namespace copied later are only learned when its mount table is read\n",
                 rc);
-    else
+    } else {
         kr_clone_ns_ok = true;
+    }
     /* And the mount-time registration, which is what covers a filesystem mounted while
      * the module is already up (see the note above kr_newmnt).  Also optional in the
      * sense that hiding keeps working for everything the scan saw - but without it a
      * mount that appears later is not hidden anywhere, so a failure is reported. */
-    rc = register_kretprobe(&kr_newmnt);
-    if (rc)
-        pr_warn("sus_mount: register_kretprobe(attach_recursive_mnt) failed %d - a mount created after the enable is NOT hidden (not marked, no identity recorded)\n",
+    rc = susfs_hook_register(&sm_newmnt_hook);
+    if (rc < 0) {
+        pr_warn("sus_mount: hook_register(attach_recursive_mnt) failed %d - a mount created after the enable is NOT hidden (not marked, no identity recorded)\n",
                 rc);
-    else
+    } else {
         kr_newmnt_ok = true;
+    }
     mount_registered = true;
+    mutex_unlock(&sus_mount_ctl_lock);
     return 0;
 }
 
