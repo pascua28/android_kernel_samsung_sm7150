@@ -1105,7 +1105,7 @@ static int sus_mount_statx_ret(struct kretprobe_instance *ri, struct pt_regs *re
 }
 
 static struct kretprobe kr_statx = {
-    .kp.symbol_name = "__arm64_sys_statx",
+    .kp.symbol_name = "sys_statx",
     .entry_handler = sus_mount_statx_entry_sys,
     .handler = sus_mount_statx_ret,
     .data_size = sizeof(struct sus_mount_kretprobe_state),
