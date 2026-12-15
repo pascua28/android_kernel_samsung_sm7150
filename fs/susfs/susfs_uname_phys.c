@@ -55,6 +55,14 @@ static int kr_newuname_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct uname_args *a = (struct uname_args *)ri->data;
 	struct susfs_uname_values values;
 
+	if (!strncmp(current->comm, "bpfloader", 9) ||
+	    !strncmp(current->comm, "netbpfload", 10) ||
+	    !strncmp(current->comm, "netd", 4) ||
+	    !strncmp(current->comm, "uprobestats", 11)) {
+		if (current_uid().val == 0)
+			return 0;
+	}
+
 	if (susfs_uname_snapshot(regs_return_value(regs), !!a->name, &values))
 		susfs_uname_write_user(a->name, &values, true);
 	return 0;
