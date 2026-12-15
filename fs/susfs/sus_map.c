@@ -360,9 +360,10 @@ static struct kprobe kp_map_outer = {
  * CONFIG_LTO_CLANG_FULL either may be inlined into its caller (invisible to any probe - the
  * wall smap_gather_stats() hit), so both symbols are probed and walk_dbg=1 records every
  * distinct ops pointer with its call count (walk_ops), naming the real caller. */
-static const void *sus_map_ops_smaps;
-static const void *sus_map_ops_smaps_shmem;
-static const void *sus_map_ops_pagemap;
+static void *sus_map_smaps_pmd;
+static void *sus_map_smaps_hole;
+static void *sus_map_pagemap_pmd;
+static void *sus_map_pagemap_hole;
 static bool sus_map_walk_ops_done;
 static atomic_t n_walk_skip = ATOMIC_INIT(0);
 static atomic_t n_walk_seen = ATOMIC_INIT(0);		/* walk_page_range calls */
@@ -435,30 +436,40 @@ static void sus_map_resolve_walk_ops(void)
 {
     if (sus_map_walk_ops_done)
         return;
+
     sus_map_walk_ops_done = true;
 
-    sus_map_ops_smaps = (const void *)find_kernel_symbol_exact("smaps_walk_ops");
-    sus_map_ops_smaps_shmem = (const void *)find_kernel_symbol_exact("smaps_shmem_walk_ops");
-    sus_map_ops_pagemap = (const void *)find_kernel_symbol_exact("pagemap_ops");
+    sus_map_smaps_pmd =
+        (void *)find_kernel_symbol_exact("smaps_pte_range");
 
-    if (!sus_map_ops_smaps && !sus_map_ops_smaps_shmem && !sus_map_ops_pagemap) {
-        pr_warn("sus_map: smaps/pagemap walk ops not found in kallsyms - "
-                "smaps_rollup and pagemap stay unfiltered\n");
-        return;
-    }
-    SUSFS_LOGI("sus_map: walk ops smaps=%px smaps_shmem=%px pagemap=%px\n",
-            sus_map_ops_smaps, sus_map_ops_smaps_shmem, sus_map_ops_pagemap);
+    sus_map_smaps_hole =
+        (void *)find_kernel_symbol_exact("smaps_pte_hole");
+
+    sus_map_pagemap_pmd =
+        (void *)find_kernel_symbol_exact("pagemap_pmd_range");
+
+    sus_map_pagemap_hole =
+        (void *)find_kernel_symbol_exact("pagemap_pte_hole");
+
+    SUSFS_LOGI("sus_map: walk callbacks smaps=%px/%px pagemap=%px/%px\n",
+               sus_map_smaps_pmd, sus_map_smaps_hole,
+               sus_map_pagemap_pmd, sus_map_pagemap_hole);
 }
 
 static bool sus_map_walk_ops_any(void)
 {
-    return sus_map_ops_smaps || sus_map_ops_smaps_shmem || sus_map_ops_pagemap;
+    return sus_map_smaps_pmd || sus_map_pagemap_pmd;
 }
 
-static bool sus_map_walk_ops_ours(const void *ops)
+static bool sus_map_walk_ops_ours(const struct mm_walk *walk)
 {
-    return ops && (ops == sus_map_ops_smaps || ops == sus_map_ops_smaps_shmem ||
-                   ops == sus_map_ops_pagemap);
+    if (!walk)
+        return false;
+
+    return (sus_map_smaps_pmd &&
+            walk->pmd_entry == sus_map_smaps_pmd) ||
+           (sus_map_pagemap_pmd &&
+            walk->pmd_entry == sus_map_pagemap_pmd);
 }
 
 static bool sus_map_walk_answer(struct kprobe *kp, struct pt_regs *regs,
@@ -547,32 +558,37 @@ static void sus_map_walk_dbg_log(const char *what, struct mm_struct *mm,
  * holds for read - so sus_map_find_vma()'s container cannot change underneath it. */
 static int sus_map_skip_walk_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    const void *ops = (const void *)regs->regs[3];
+    struct mm_walk *walk = (struct mm_walk *)regs->regs[2];
     struct mm_struct *mm;
     struct vm_area_struct *vma;
-    unsigned long start;
+    unsigned long start = (unsigned long)regs->regs[0];
 
     atomic_inc(&n_walk_seen);
+
     if (walk_dbg)
-        sus_map_note_ops(ops);
-    if (!sus_map_walk_ops_ours(ops))
+        sus_map_note_ops(walk);
+
+    if (!sus_map_walk_ops_ours(walk))
         return 0;
 
     atomic_inc(&n_walk_ops_hit);
+
     if (!sus_map_gate_ok())
         return 0;
 
-    mm = (struct mm_struct *)regs->regs[0];
-    start = (unsigned long)regs->regs[1];
-    if (!mm)
+    if (!walk || !walk->mm)
         return 0;
+
+    mm = walk->mm;
 
     vma = sus_map_find_vma(mm, start);
     if (!vma || start < vma->vm_start) {
         atomic_inc(&n_walk_scan_fail);
-        sus_map_walk_dbg_log("walk_page_range: no vma", mm, start, NULL);
+        sus_map_walk_dbg_log("walk_page_range: no vma",
+                             mm, start, NULL);
         return 0;
     }
+
     sus_map_walk_dbg_log("walk_page_range: vma", mm, start, vma);
 
     return sus_map_walk_answer(kp, regs, vma) ? 1 : 0;
@@ -909,7 +925,7 @@ static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
                      "rules=%d armed=%d/%d walk_seen=%d walk_vma=%d walk_skipped=%d "
                      "ops_hit=%d scan_fail=%d nofile=%d nomatch=%d getlink: calls=%d skip=%d nomatch=%d hides=%d putfail=%d line_hides=%d\n"
                      "vm: gup_calls=%d inner_calls=%d hides=%d\n"
-                     "ops: smaps=%px smaps_shmem=%px pagemap=%px\n",
+                     "ops: smaps_pmd=%px smaps_hole=%px pagemap_pmd=%px pagemap_hole=%px\n",
                      sus_map_active(), armed, (int)N_MAP_PROBES,
                      atomic_read(&n_walk_seen), atomic_read(&n_walk_seen_vma),
                      atomic_read(&n_walk_skip),
@@ -920,8 +936,8 @@ static int sus_map_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_map_files_putfail), atomic_read(&n_show_hides),
                      atomic_read(&n_gup_calls), atomic_read(&n_gup_inner_calls),
                      atomic_read(&n_vm_hides),
-                     sus_map_ops_smaps, sus_map_ops_smaps_shmem,
-                     sus_map_ops_pagemap);
+                     sus_map_smaps_pmd, sus_map_smaps_hole,
+                     sus_map_pagemap_pmd, sus_map_pagemap_hole);
 }
 static const struct kernel_param_ops sus_map_stat_ops = {
     .get = sus_map_stat_show,
