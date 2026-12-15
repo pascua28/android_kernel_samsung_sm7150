@@ -658,7 +658,7 @@ static struct kprobe kp_gup_inner = {
     .symbol_name = "pin_user_pages_remote",
     .pre_handler = sus_map_vm_access_pre,
 };
-#else
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
 static struct kprobe kp_gup_inner = {
     .symbol_name = "__get_user_pages_remote",
     .pre_handler = sus_map_vm_access_pre,
@@ -667,8 +667,9 @@ static struct kprobe kp_gup_inner = {
 
 static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    struct mm_struct *mm = (struct mm_struct *)regs->regs[0];
-    unsigned long addr = regs->regs[1];
+    struct task_struct *tsk = (struct task_struct *)regs->regs[0];
+    struct mm_struct *mm = (struct mm_struct *)regs->regs[1];
+    unsigned long addr = regs->regs[2];
     struct vm_area_struct *vma;
     struct inode *inode;
 
@@ -679,21 +680,23 @@ static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
     if (!mm || !addr)
         return 0;
 
-    atomic_inc(kp == &kp_gup_inner ? &n_gup_inner_calls : &n_gup_calls);
+    atomic_inc(&n_gup_calls);
 
-    /* both callers hold mmap_read_lock: the *_remote contract of this primitive */
+    /* Caller must hold mmap_sem */
     vma = find_vma(mm, addr);
     if (!vma || !vma->vm_file)
         return 0;
+
     inode = file_inode(vma->vm_file);
     if (!inode)
         return 0;
+
     if (!sus_map_lookup(inode->i_ino, inode->i_sb->s_dev))
         return 0;
 
     atomic_inc(&n_vm_hides);
-    regs_set_return_value(regs, 0);     /* "nothing transferred" */
-    regs->pc = regs->regs[30];          /* skip the call: nothing is pinned */
+    regs_set_return_value(regs, 0);
+    regs->pc = regs->regs[30];
     return 1;
 }
 
@@ -828,7 +831,10 @@ static struct susfs_hook map_files_hook = {
 /* Kept in one table so init and exit cannot drift apart. */
 static struct kprobe *const map_probes[] = {
     &kp_map, &kp_map_smap, &kp_map_outer, &kp_map_walk, &kp_map_walk_vma,
-    &kp_gup_remote, &kp_gup_inner,
+    &kp_gup_remote,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+    &kp_gup_inner,
+#endif
 };
 #define N_MAP_PROBES ARRAY_SIZE(map_probes)
 
@@ -839,7 +845,9 @@ static const struct susfs_hook_probe map_hook_probes[] = {
     { .kp = &kp_map_walk },
     { .kp = &kp_map_walk_vma },
     { .kp = &kp_gup_remote },
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
     { .kp = &kp_gup_inner },
+#endif
 };
 
 #define SUS_MAP_HOOK_DEF(idx, tgt, nm) \
