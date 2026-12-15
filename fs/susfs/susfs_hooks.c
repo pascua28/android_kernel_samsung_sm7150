@@ -920,7 +920,6 @@ static const struct target_desc target_desc[SUSFS_HOOK_TARGET_COUNT] = {
 	[SUSFS_HOOK_TARGET_SHOW_MOUNTINFO]		= { "show_mountinfo", 15, NULL },
 	[SUSFS_HOOK_TARGET_SHOW_VFSMNT]			= { "show_vfsmnt", 16, NULL },
 	[SUSFS_HOOK_TARGET_ARM64_SYS_STATX]		= { "__arm64_sys_statx", 17, NULL },
-	[SUSFS_HOOK_TARGET_DO_STATX]			= { "do_statx", 18, NULL },
 	[SUSFS_HOOK_TARGET_GENERIC_SHUTDOWN_SUPER]	= { "generic_shutdown_super", 19, NULL },
 	[SUSFS_HOOK_TARGET_COPY_MNT_NS]			= { "copy_mnt_ns", 20, NULL },
 	[SUSFS_HOOK_TARGET_ATTACH_RECURSIVE_MNT]	= { "attach_recursive_mnt", 21, NULL },

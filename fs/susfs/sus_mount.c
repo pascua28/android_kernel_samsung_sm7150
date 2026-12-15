@@ -1113,15 +1113,6 @@ static struct kretprobe kr_statx = {
 };
 static bool kr_statx_ok;
 
-static struct kretprobe kr_statx_do = {
-    .kp.symbol_name = "do_statx",
-    .entry_handler = sus_mount_statx_entry_do,
-    .handler = sus_mount_statx_ret,
-    .data_size = sizeof(struct sus_mount_kretprobe_state),
-    .maxactive = 16,
-};
-static bool kr_statx_do_ok;
-
 /* Reachability/effect counters, one line per hook: "installed" says nothing about
  * whether the rewrite ever happened. */
 static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
@@ -1139,8 +1130,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      "newmount: seen=%d recorded=%d pathfail=%d (probe=%d)\n"
                      "keep: prefixes=%d rescans=%d\n"
                      "fdinfo: probes=%d entry=%d hits=%d rewrites=%d nolabel=%d\n"
-                     "statx: entry=%d ret=%d hits=%d rewrites=%d nobuf=%d err=%d copyfail=%d nomap=%d "
-                     "(sys=%d do=%d)\n",
+                     "statx: entry=%d ret=%d hits=%d rewrites=%d nobuf=%d err=%d copyfail=%d nomap=%d\n",
                      sus_mount_idmap_live(), sus_mount_idmap_used(),
                      sus_mount_ident_live(), sus_mount_ident_used(), mount_registered,
                      (int)sus_mount_is_su_domain(),
@@ -1168,7 +1158,7 @@ static int sus_mount_stat_show(char *buf, const struct kernel_param *kp)
                      atomic_read(&n_statx_hits), atomic_read(&n_statx_rewrites),
                      atomic_read(&n_statx_nobuf), atomic_read(&n_statx_err),
                      atomic_read(&n_statx_copyfail), atomic_read(&n_statx_nomap),
-                     (int)kr_statx_ok, (int)kr_statx_do_ok);
+                     (int)kr_statx_ok);
 }
 static const struct kernel_param_ops sus_mount_stat_ops = {
     .get = sus_mount_stat_show,
@@ -2190,12 +2180,6 @@ static struct susfs_hook sm_statx_hook = {
     .target = SUSFS_HOOK_TARGET_ARM64_SYS_STATX,
     .probes = &sm_statx_probe, .nprobes = 1,
 };
-static const struct susfs_hook_probe sm_statx_do_probe = { .kr = &kr_statx_do };
-static struct susfs_hook sm_statx_do_hook = {
-    .owner = "sus_mount", .name = "do_statx",
-    .target = SUSFS_HOOK_TARGET_DO_STATX,
-    .probes = &sm_statx_do_probe, .nprobes = 1,
-};
 static const struct susfs_hook_probe sm_sb_down_probe = { .kp = &kp_sb_down };
 static struct susfs_hook sm_sb_down_hook = {
     .owner = "sus_mount", .name = "generic_shutdown_super",
@@ -2243,10 +2227,6 @@ static void sus_mount_unregister(void)
     if (kr_statx_ok) {
         susfs_hook_unregister(&sm_statx_hook);
         kr_statx_ok = false;
-    }
-    if (kr_statx_do_ok) {
-        susfs_hook_unregister(&sm_statx_do_hook);
-        kr_statx_do_ok = false;
     }
     if (kp_sb_down_ok) {
         susfs_hook_unregister(&sm_sb_down_hook);
@@ -2340,12 +2320,6 @@ static int sus_mount_register(void)
         pr_warn("sus_mount: hook_register(__arm64_sys_statx) failed %d - statx keeps returning the real stx_mnt_id\n", rc);
     } else {
         kr_statx_ok = true;
-    }
-    rc = susfs_hook_register(&sm_statx_do_hook);
-    if (rc < 0) {
-        pr_warn("sus_mount: hook_register(do_statx) failed %d - the second statx landing point is not armed\n", rc);
-    } else {
-        kr_statx_do_ok = true;
     }
     /* Optional too, but it is the ONLY thing that invalidates a record when its
      * filesystem is unmounted, and the numbers the records are keyed by do get
