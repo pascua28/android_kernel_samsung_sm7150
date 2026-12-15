@@ -1042,11 +1042,10 @@ static atomic_t n_statx_nomap = ATOMIC_INIT(0);
 static int sus_mount_statx_entry_sys(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
     struct sus_mount_kretprobe_state *st = (struct sus_mount_kretprobe_state *)ri->data;
-    const struct pt_regs *uregs = (const struct pt_regs *)regs->regs[0];
 
     atomic_inc(&n_statx_entry);
     st->where = 's';
-    st->ubuf = uregs ? (unsigned long)uregs->regs[4] : 0;
+    st->ubuf = regs->regs[4];
     return 0;
 }
 
