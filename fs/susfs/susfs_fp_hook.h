@@ -7,6 +7,7 @@
 #define __SUSFS_FP_HOOK_H
 
 #include <linux/types.h>
+#include <linux/syscalls.h>
 
 struct pt_regs;
 

@@ -683,7 +683,6 @@ static struct kprobe kp_gup_inner = {
 
 static int sus_map_vm_access_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-    struct task_struct *tsk = (struct task_struct *)regs->regs[0];
     struct mm_struct *mm = (struct mm_struct *)regs->regs[1];
     unsigned long addr = regs->regs[2];
     struct vm_area_struct *vma;
